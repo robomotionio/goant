@@ -383,6 +383,7 @@ func (rt *Runtime) publishCompiledFrame(depth int) *vmFrame {
 	f.stack, f.withStack = nil, nil
 	f.varObj, f.newTarget = 0, 0
 	f.pending, f.completed = 0, 0
+	f.handlers = nil
 	return f
 }
 
@@ -438,6 +439,7 @@ func (rt *Runtime) runFrameBody(fn *svFunc, cl *closure, fnVal, thisVal Value, a
 		f.locals, f.stack, f.withStack = locals, stack, withStack
 		f.varObj, f.newTarget = varObj, newTarget
 		f.pending, f.completed = pendingThrow, comp.value
+		f.handlers = handlers
 	}
 	// The operand stack is a fixed-length buffer with an explicit pointer, not a
 	// slice that grows and shrinks. Reslicing wrote the whole slice header — and
@@ -535,6 +537,12 @@ func (rt *Runtime) runFrameBody(fn *svFunc, cl *closure, fnVal, thisVal Value, a
 		return -1
 	}
 
+	// strict is the strictness of the code running, which is the function's except
+	// inside a class definition: that is strict code wherever it stands, and its
+	// heritage and computed keys run in the enclosing function's frame
+	// (OpSpecialObj kinds 6 and 7).
+	var strict bool
+
 restart:
 	// A tail callee is a fresh function in a reused frame, so whatever the
 	// caller's dealings with the tier were, they are not this one's.
@@ -542,7 +550,8 @@ restart:
 	// OrdinaryCallBindThis for a non-strict function: a nullish `this` becomes the
 	// global object, and a primitive `this` is boxed via ToObject. Strict
 	// functions keep `this` as-is (strict.this-undefined-in-function).
-	rt.frameStrict = fn.isStrict
+	strict = fn.isStrict
+	rt.frameStrict = strict
 	if !fn.isStrict {
 		if thisVal.IsNullish() {
 			thisVal = rt.global
@@ -780,7 +789,13 @@ running:
 			// non-callable method, a throw, or a non-Object result — does not
 			// override the in-flight throw.
 			iter := pop()
-			suppress := comp.kind == compThrow
+			//
+			// That completion is with the finally body executing now, if there is one.
+			pend := comp
+			if n := len(handlers); n > 0 && handlers[n-1].kind == hFinally {
+				pend = handlers[n-1].comp
+			}
+			suppress := pend.kind == compThrow
 			if iter.IsObjectType() {
 				rf, e := rt.getField(iter, "return")
 				switch {
@@ -853,7 +868,7 @@ running:
 			// shared with the compiled tier rather than written twice.
 			name := fn.constNames[readU32(code, ip+1)]
 			flags := code[ip+7]
-			base, wv, we := rt.withGetVar(fn, cl, locals, withStack, name, flags, int(readU16(code, ip+5)))
+			base, wv, we := rt.withGetVar(strict, cl, locals, withStack, varObj, name, flags, int(readU16(code, ip+5)))
 			if we != nil {
 				thrown = we
 				goto unwind
@@ -873,7 +888,7 @@ running:
 			if flags&withFlagRef != 0 {
 				wbase = pop()
 			}
-			if we := rt.withPutVar(fn, cl, locals, withStack, name, flags,
+			if we := rt.withPutVar(strict, cl, locals, withStack, varObj, name, flags,
 				int(readU16(code, ip+5)), wbase, wval); we != nil {
 				thrown = we
 				goto unwind
@@ -883,7 +898,8 @@ running:
 			}
 			ip += 8
 		case OpWithDelVar:
-			wok, we := rt.withDelVar(withStack, fn.constNames[readU32(code, ip+1)])
+			wnm := readU32(code, ip+1)
+			wok, we := rt.withDelVar(withStack, fn.constNames[wnm&^withDelLexical], wnm&withDelLexical != 0)
 			if we != nil {
 				thrown = we
 				goto unwind
@@ -960,6 +976,11 @@ running:
 				if privEnv != nil {
 					privEnv = privEnv.parent
 				}
+			case 6:
+				// Enter the parts of a class definition a sloppy function evaluates.
+				strict, rt.frameStrict = true, true
+			case 7:
+				strict, rt.frameStrict = fn.isStrict, fn.isStrict
 			default:
 				push(mkundef())
 			}
@@ -1235,7 +1256,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property '" + name + "'")
 				goto unwind
 			}
@@ -1269,7 +1290,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property")
 				goto unwind
 			}
@@ -1382,12 +1403,16 @@ running:
 				ip += 5
 				continue
 			}
-			if fn.isStrict && !rt.hasProp(rt.global, name) {
+			if strict && !rt.hasProp(rt.global, name) {
 				thrown = rt.referenceError(name + " is not defined")
 				goto unwind
 			}
-			ok := rt.setProp(rt.global, name, val)
-			if !ok && fn.isStrict {
+			ok, e := rt.putGlobal(name, val)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property '" + name + "'")
 				goto unwind
 			}
@@ -1421,7 +1446,10 @@ running:
 				// throws, even though the reference resolved.
 				thrown = rt.referenceError(pcName + " is not defined")
 				goto unwind
-			} else if !rt.setProp(rt.global, pcName, pcVal) {
+			} else if ok, e := rt.putGlobal(pcName, pcVal); e != nil {
+				thrown = e
+				goto unwind
+			} else if !ok {
 				thrown = rt.typeError("Cannot assign to read only property '" + pcName + "'")
 				goto unwind
 			}
@@ -1537,7 +1565,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only super property")
 				goto unwind
 			}
@@ -1776,7 +1804,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot delete property of a non-configurable object")
 				goto unwind
 			}
@@ -2138,10 +2166,10 @@ running:
 			push(resumed)
 			ip++
 		case OpTryPush:
-			handlers = append(handlers, tryHandler{kind: hTry, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hTry, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict})
 			ip += 5
 		case OpTryPushFinally:
-			handlers = append(handlers, tryHandler{kind: hTryFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hTryFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict})
 			ip += 5
 		case OpTryPop:
 			// Pop the innermost catch / try-finally handler (skipping any executing
@@ -2161,7 +2189,9 @@ running:
 		case OpFinally:
 			// Enter a finally body: install a finally handler whose landing is the
 			// code after OP_FINALLY_RET (the normal-completion continuation).
-			handlers = append(handlers, tryHandler{kind: hFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict, comp: comp})
+			comp = completion{}
+			syncFrame()
 			ip += 5
 		case OpFinallyDiscard:
 			// Leave a finally body abnormally (break/continue): drop its handler and
@@ -2176,6 +2206,7 @@ running:
 			landing := ip + 1
 			if len(handlers) > 0 && handlers[len(handlers)-1].kind == hFinally {
 				landing = handlers[len(handlers)-1].catchIP
+				comp = handlers[len(handlers)-1].comp
 				handlers = handlers[:len(handlers)-1]
 			}
 			switch comp.kind {
@@ -2576,6 +2607,7 @@ running:
 				}
 				sp = h.stackDepth
 				privEnv = h.privEnv
+				strict, rt.frameStrict = h.strict, h.strict
 				if h.kind == hTryFinally {
 					// Run the finally with the throw pending; OP_FINALLY_RET re-raises.
 					comp = completion{kind: compThrow, value: thrown.Value}
@@ -2619,6 +2651,11 @@ type tryHandler struct {
 	catchIP    int        // landing ip (catch tag, finally entry, or post-finally)
 	stackDepth int        // stack length to restore on entry
 	privEnv    *privScope // class private environment to restore on entry
+	strict     bool       // strictness to restore on entry (see the strict local)
+	// comp is, for an executing finally body, the completion it was entered with.
+	// It belongs to the body rather than to the frame because the body can hold
+	// another try/finally, whose own completions come and go meanwhile.
+	comp completion
 }
 
 // handler kinds (ant SV_HANDLER_*).

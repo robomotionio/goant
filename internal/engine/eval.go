@@ -1,5 +1,7 @@
 package engine
 
+import "strings"
+
 // Direct eval support.
 //
 // `eval(src)` where the callee is the syntactic `eval` reference (still bound to
@@ -33,7 +35,14 @@ type evalBinding struct {
 	isLexical  bool // a let/const/class binding — an eval `var` may not shadow it
 	catchParam bool // a simple identifier catch parameter: Annex B.3.4 lets an
 	// eval'd `var` (or FunctionDeclaration) of the same name coexist with it
+	static    bool // resolved without asking any with-object or variable object
+	callerVar bool // a binding of the VariableEnvironment the eval declares into
 }
+
+// shadowedVarPrefix names, in an evalScope, the variable a catch parameter of the
+// same name hides from the eval: what its `function e(){}` binds, while the plain
+// name goes on meaning the parameter.
+const shadowedVarPrefix = "*var:"
 
 // evalScope is the compile-time snapshot of the lexical context at one direct
 // eval call site: the caller bindings the eval body may borrow, plus flags
@@ -165,17 +174,16 @@ func (rt *Runtime) performIndirectEval(src string) (Value, *ThrowError) {
 // ---- compile-time: direct-eval detection and scope capture ----
 
 // isDirectEvalCall reports whether call node n is a direct eval: the callee is
-// the bare identifier `eval` resolving to a free (global) reference, not a local
-// or captured binding and not inside a `with` (where it could resolve dynamically).
+// the bare identifier `eval`, whatever that is bound to — a parameter, a local or
+// a with-object's property can hold %eval% as well as the global does.
 func (c *compiler) isDirectEvalCall(n *Node) bool {
 	if n.Left == nil || n.Left.Kind != NIdent || n.Left.Str != "eval" {
 		return false
 	}
-	// A with-object may shadow `eval`, but only at RUN time — the call site is
-	// still a direct eval when it does not. The callee is read through the with
-	// chain (leaving its `this`) and OpEval checks it against the intrinsic,
-	// falling back to an ordinary call when the with-object supplied its own.
-	return c.resolveLocal("eval") < 0 && c.resolveUpvalue("eval") < 0
+	// What the name turns out to hold is known only at RUN time: the callee is
+	// read like any other and OpEval checks it against the intrinsic, falling back
+	// to an ordinary call when it is something else.
+	return true
 }
 
 // captureEvalScope snapshots the caller bindings and context permissions visible
@@ -195,7 +203,29 @@ func (c *compiler) captureEvalScope() *evalScope {
 			continue
 		}
 		seen[lv.name] = true
-		sc.bindings = append(sc.bindings, evalBinding{name: lv.name, kind: evalBindLocal, slot: i, isConst: lv.isConst, selfName: lv.selfName, isLexical: lv.blockScoped, catchParam: lv.catchParam})
+		sc.bindings = append(sc.bindings, evalBinding{name: lv.name, kind: evalBindLocal, slot: i, isConst: lv.isConst, selfName: lv.selfName, isLexical: lv.blockScoped, catchParam: lv.catchParam, callerVar: !lv.blockScoped})
+		if lv.catchParam {
+			if slot := c.resolveFunctionVar(lv.name); slot >= 0 {
+				sc.bindings = append(sc.bindings, evalBinding{name: shadowedVarPrefix + lv.name, kind: evalBindLocal, slot: slot, callerVar: true})
+			}
+		}
+	}
+	if c.borrowed != nil {
+		// Eval code of its own: whatever its caller lent it is in scope for a
+		// further eval too, whether or not this code happens to mention it. A
+		// variable of the caller's is still in the variable environment, which
+		// sloppy eval code shares.
+		for _, b := range c.borrowed.bindings {
+			shadowed := strings.HasPrefix(b.name, shadowedVarPrefix)
+			if seen[b.name] || !shadowed && !borrowableName(b.name) {
+				continue
+			}
+			if uv := c.resolveBorrowed(b.name); uv >= 0 {
+				seen[b.name] = true
+				b.kind, b.slot = evalBindUpval, uv
+				sc.bindings = append(sc.bindings, b)
+			}
+		}
 	}
 	for i, u := range c.upvalues {
 		if seen[u.name] || !borrowableName(u.name) {
@@ -215,6 +245,19 @@ func (c *compiler) captureEvalScope() *evalScope {
 			seen[lv.name] = true
 			if uv := c.resolveUpvalue(lv.name); uv >= 0 {
 				sc.bindings = append(sc.bindings, evalBinding{name: lv.name, kind: evalBindUpval, slot: uv, isConst: c.upvalues[uv].isConst, selfName: c.upvalues[uv].selfName, isLexical: lv.blockScoped, catchParam: lv.catchParam})
+			}
+		}
+		if e.borrowed == nil {
+			continue
+		}
+		for _, b := range e.borrowed.bindings { // e is eval code: as above
+			if seen[b.name] || !borrowableName(b.name) {
+				continue
+			}
+			if uv := c.resolveUpvalue(b.name); uv >= 0 {
+				seen[b.name] = true
+				b.kind, b.slot, b.callerVar = evalBindUpval, uv, false
+				sc.bindings = append(sc.bindings, b)
 			}
 		}
 	}
@@ -246,11 +289,15 @@ func (c *compiler) captureEvalScope() *evalScope {
 		}
 	}
 
+	for i := range sc.bindings {
+		sc.bindings[i].static = !c.nameIsWithRouted(sc.bindings[i].name)
+	}
+
 	// Context permissions: inside function code (not the top-level script/eval),
 	// new.target/arguments are permitted unless the immediately enclosing function
 	// is an arrow; super is permitted when the function carries a home object or
 	// class-super bindings. These are refined as later commits thread the context.
-	sc.inFunction = !c.isScript
+	sc.inFunction = !c.isScript || c.borrowed != nil && c.borrowed.inFunction
 	sc.strict = c.fn.isStrict
 	sc.newTargetAllowed = c.newTargetAvailable()
 	sc.argumentsAllowed = !c.isScript && !c.fn.isArrow
@@ -285,8 +332,11 @@ func (c *compiler) captureEvalScope() *evalScope {
 			break
 		}
 	}
-	if c.inParamExpr {
+	switch {
+	case c.inParamExpr:
 		sc.paramNames = c.paramNames
+	case c.borrowed != nil:
+		sc.paramNames = c.borrowed.paramNames
 	}
 	sc.inFieldInit = c.inClassFieldInitContext()
 	if sc.inFieldInit {
@@ -518,29 +568,70 @@ func (c *compiler) resolveBorrowed(name string) int {
 	return -1
 }
 
-// borrowedIsCallerVar reports whether a borrowed name is a binding of the CALLER
-// FRAME itself rather than one the caller only reaches through its closure. Only
-// the former lies in the eval's VariableEnvironment: EvalDeclarationInstantiation
-// asks varEnv.HasBinding, so `var x` naming an ENCLOSING function's binding
-// creates a new binding here that shadows it, instead of writing through.
-func (c *compiler) borrowedIsCallerVar(name string) bool {
-	if c.borrowed == nil {
-		return false
-	}
-	for _, b := range c.borrowed.bindings {
-		if b.name == name {
-			return b.kind == evalBindLocal
+// borrowedBinding returns the caller binding of that name lent to this eval code.
+func (c *compiler) borrowedBinding(name string) (evalBinding, bool) {
+	if c.borrowed != nil {
+		for _, b := range c.borrowed.bindings {
+			if b.name == name {
+				return b, true
+			}
 		}
 	}
-	return false
+	return evalBinding{}, false
 }
 
-// evalVarUpdatesBorrowed reports whether an eval `var`/function declaration of
-// name writes through to the caller binding of that name. With no variable
-// object of its own the eval has no alternative; with one, only a binding of the
-// caller frame is in its variable environment.
-func (c *compiler) evalVarUpdatesBorrowed(name string) bool {
-	return !c.evalVarDynamic || c.borrowedIsCallerVar(name)
+// borrowedCallerVar resolves a name the CALLER's VariableEnvironment binds, or
+// returns -1. Only that lies in the eval's own: EvalDeclarationInstantiation asks
+// varEnv.HasBinding, so `var x` naming an ENCLOSING function's binding creates a
+// new binding here that shadows it, instead of writing through.
+func (c *compiler) borrowedCallerVar(name string) int {
+	if b, ok := c.borrowedBinding(name); ok && b.callerVar {
+		return c.resolveBorrowed(name)
+	}
+	if _, ok := c.borrowedBinding(shadowedVarPrefix + name); ok {
+		return c.resolveBorrowed(shadowedVarPrefix + name)
+	}
+	return -1
+}
+
+// evalVarStore returns the store a sloppy direct eval's `var name = …` makes, or
+// nil when that is not what this is. The declaration put the binding in the
+// caller's variable environment; the initializer is an ordinary assignment to
+// whatever the name resolves to from here, which need not be the same binding —
+// a catch parameter or a with-object can be nearer.
+func (c *compiler) evalVarStore(name string) func() {
+	if c.borrowed == nil || c.fn.isStrict || c.resolveLocal(name) >= 0 {
+		return nil
+	}
+	if b, ok := c.borrowedBinding(name); ok && b.catchParam {
+		uv := c.resolveBorrowed(name)
+		return func() { c.emitOpU16(OpPutUpval, uint16(uv)) }
+	}
+	if c.inheritedWith {
+		return func() { c.emitWithVar(OpWithPutVar, name) }
+	}
+	return nil
+}
+
+// storeVarEnv consumes the value on the stack into the VariableEnvironment's
+// binding of name: not the nearest binding, as an assignment would have it.
+func (c *compiler) storeVarEnv(name string) {
+	if slot := c.resolveFunctionVar(name); slot >= 0 {
+		c.emitOpU16(OpPutLocal, uint16(slot))
+		return
+	}
+	if c.evalVarDynamic {
+		if uv := c.borrowedCallerVar(name); uv >= 0 {
+			c.emitOpU16(OpPutUpval, uint16(uv))
+			return
+		}
+		c.emit(OpWithPutVar)
+		c.emitU32(uint32(c.constant(c.rt.internString(name))))
+		c.emitU16(0)
+		c.emitByte(withFallbackVarEnv)
+		return
+	}
+	c.bindDeclared(name)
 }
 
 // ---- run time: compiling and executing a direct eval body ----
@@ -565,8 +656,9 @@ func parseEvalSource(filename, src string, strict bool, sc *evalScope) (*Node, e
 // caller scope. Free names resolve to caller bindings (captured as upvalues);
 // the eval's own let/const stay frame-local. strict is the eval's effective
 // strictness (caller strict or a "use strict" prologue).
-func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc *evalScope, strict bool, varObj Value) (*svFunc, error) {
+func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc *evalScope, strict bool, varObj Value, inWith bool, annexBSkip map[string]bool) (*svFunc, error) {
 	c := &compiler{
+		annexBSkip: annexBSkip,
 		rt:         rt,
 		isScript:   true,
 		isEval:     true,
@@ -597,6 +689,8 @@ func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc
 		c.inheritedWith = true
 		c.fn.evalVarObj = true
 		c.evalVarDynamic = !strict
+	} else if inWith {
+		c.inheritedWith = true // global code: the with-objects around the call
 	}
 
 	c.completionSlot = c.addLocal("*completion*", false)
@@ -628,7 +722,10 @@ func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc
 		names := evalVarDeclaredNames(prog.Args)
 		g := rt.objPtr(rt.global)
 		for name := range names {
-			if c.borrowed != nil && c.evalVarUpdatesBorrowed(name) && c.resolveBorrowed(name) >= 0 {
+			if annexBSkip[name] {
+				continue
+			}
+			if c.evalVarDynamic && c.borrowedCallerVar(name) >= 0 {
 				continue
 			}
 			if c.evalVarGlobal {
@@ -662,9 +759,6 @@ func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc
 		topLevelFuncNames(prog.Args, funcNames)
 		g := rt.objPtr(rt.global)
 		for name := range funcNames {
-			if c.borrowed != nil && c.resolveBorrowed(name) >= 0 {
-				continue
-			}
 			if d := g.ownDescriptor(name); d.exists && d.configable {
 				g.defineOwn(name, mkundef(), attrWritable|attrEnumerable|attrConfigurable)
 			}
@@ -720,6 +814,18 @@ func (rt *Runtime) performDirectEval(src string, sc *evalScope, callerCl *closur
 	// caller that lies between the eval and its variable environment — a
 	// SyntaxError. A strict eval keeps its declarations in its own variable
 	// environment, so no such conflict arises.
+	//
+	// Annex B.3.3.3: that is for what the code declares. A block function whose
+	// extra var would conflict simply does not get one.
+	var annexBSkip map[string]bool
+	skipAnnexB := func(name string) {
+		if evalVarDeclaredNames(prog.Args)[name] {
+			if annexBSkip == nil {
+				annexBSkip = map[string]bool{}
+			}
+			annexBSkip[name] = true
+		}
+	}
 	if !evalStrict {
 		var varNames map[string]bool
 		for _, b := range sc.bindings {
@@ -732,9 +838,11 @@ func (rt *Runtime) performDirectEval(src string, sc *evalScope, callerCl *closur
 				continue
 			}
 			if varNames == nil {
-				varNames = evalVarDeclaredNames(prog.Args)
+				varNames = evalVarDeclaredNamesMode(prog.Args, true)
 			}
-			if varNames[b.name] {
+			if !varNames[b.name] {
+				skipAnnexB(b.name)
+			} else {
 				ev, _ := rt.construct(rt.errors.syntaxErr,
 					[]Value{rt.newString("Identifier '" + b.name + "' has already been declared")})
 				return mkundef(), &ThrowError{Value: ev, rt: rt}
@@ -745,8 +853,11 @@ func (rt *Runtime) performDirectEval(src string, sc *evalScope, callerCl *closur
 	// EvalDeclarationInstantiation: a `var arguments` (or a function named
 	// `arguments`) in a non-arrow function's parameter-expression scope conflicts
 	// with the parameter environment's `arguments` binding — a SyntaxError.
-	if sc.paramNames != nil {
-		for name := range evalVarDeclaredNames(prog.Args) {
+	if sc.paramNames != nil && !evalStrict {
+		for name := range sc.paramNames {
+			skipAnnexB(name)
+		}
+		for name := range evalVarDeclaredNamesMode(prog.Args, true) {
 			if sc.paramNames[name] {
 				ev, _ := rt.construct(rt.errors.syntaxErr,
 					[]Value{rt.newString("Cannot declare '" + name + "' in this eval context (it names a parameter)")})
@@ -773,7 +884,7 @@ func (rt *Runtime) performDirectEval(src string, sc *evalScope, callerCl *closur
 	// compiling or running this eval cannot overwrite it.
 	varObj, callerWith := rt.callerVarObj, rt.callerWithStack
 
-	fn, cerr := rt.compileDirectEvalBody(prog, "<eval>", src, sc, evalStrict, varObj)
+	fn, cerr := rt.compileDirectEvalBody(prog, "<eval>", src, sc, evalStrict, varObj, len(callerWith) > 0, annexBSkip)
 	if cerr != nil {
 		ev, _ := rt.construct(rt.errors.syntaxErr, []Value{rt.newString(cerr.Error())})
 		return mkundef(), &ThrowError{Value: ev, rt: rt}
@@ -799,9 +910,9 @@ func (rt *Runtime) performDirectEval(src string, sc *evalScope, callerCl *closur
 	if fn.evalVarObj {
 		// Run in the caller's dynamic scope: the same with-object chain (ending in
 		// its variable object), which the eval frame seeds from here.
-		evalCl.capturedWith = append([]Value(nil), callerWith...)
 		rt.pendingVarObj = varObj
 	}
+	evalCl.capturedWith = append([]Value(nil), callerWith...)
 
 	// Thread the caller's new.target into the eval frame (a non-arrow function
 	// direct eval sees its new.target; OpSpecialObj kind 2 reads the frame value).

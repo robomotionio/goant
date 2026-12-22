@@ -3668,7 +3668,9 @@ func jitHelper(rt *Runtime, fn *svFunc, cl *closure, args, locals []Value, ctx *
 		if fn.isStrict && !rt.hasProp(rt.global, name) {
 			return rt.referenceError(name + " is not defined")
 		}
-		if !rt.setProp(rt.global, name, val) && fn.isStrict {
+		if ok, e := rt.putGlobal(name, val); e != nil {
+			return e
+		} else if !ok && fn.isStrict {
 			return rt.typeError("Cannot assign to read only property '" + name + "'")
 		}
 		return nil
@@ -4092,7 +4094,7 @@ func jitHelper(rt *Runtime, fn *svFunc, cl *closure, args, locals []Value, ctx *
 			return rt.typeError("JIT frame")
 		}
 		if ctx.Helper == jitHelperWithGetVar {
-			base, v, e := rt.withGetVar(fn, cl, locals, f.withStack, name, flags, fbIndex)
+			base, v, e := rt.withGetVar(fn.isStrict, cl, locals, f.withStack, f.varObj, name, flags, fbIndex)
 			if e != nil {
 				return e
 			}
@@ -4110,7 +4112,7 @@ func jitHelper(rt *Runtime, fn *svFunc, cl *closure, args, locals []Value, ctx *
 			}
 			base = jitSlotAt(ctx, n-2)
 		}
-		if e := rt.withPutVar(fn, cl, locals, f.withStack, name, flags, fbIndex, base, val); e != nil {
+		if e := rt.withPutVar(fn.isStrict, cl, locals, f.withStack, f.varObj, name, flags, fbIndex, base, val); e != nil {
 			return e
 		}
 		ctx.Ret = uint64(val)
@@ -4120,7 +4122,7 @@ func jitHelper(rt *Runtime, fn *svFunc, cl *closure, args, locals []Value, ctx *
 		if f == nil {
 			return rt.typeError("JIT frame")
 		}
-		ok, e := rt.withDelVar(f.withStack, fn.constNames[uint32(ctx.Args[3])])
+		ok, e := rt.withDelVar(f.withStack, fn.constNames[uint32(ctx.Args[3])&^withDelLexical], uint32(ctx.Args[3])&withDelLexical != 0)
 		if e != nil {
 			return e
 		}
@@ -4146,7 +4148,9 @@ func jitHelper(rt *Runtime, fn *svFunc, cl *closure, args, locals []Value, ctx *
 			}
 		} else if !rt.hasProp(rt.global, name) {
 			return rt.referenceError(name + " is not defined")
-		} else if !rt.setProp(rt.global, name, val) {
+		} else if ok, e := rt.putGlobal(name, val); e != nil {
+			return e
+		} else if !ok {
 			return rt.typeError("Cannot assign to read only property '" + name + "'")
 		}
 		ctx.Ret = uint64(val)
@@ -4331,6 +4335,8 @@ func jitSpecialObjKind(k byte) string {
 		return "import.meta"
 	case 4, 5:
 		return "private-name"
+	case 6, 7:
+		return "class-strict"
 	}
 	return "unknown"
 }

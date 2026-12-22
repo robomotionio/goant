@@ -1,6 +1,9 @@
 package engine
 
-import "strconv"
+import (
+	"sort"
+	"strconv"
+)
 
 // Object constructor + Object.prototype (ant ant.c object sections /
 // builtin_object). The prototype root's methods (toString/valueOf/
@@ -804,8 +807,28 @@ func (rt *Runtime) ownKeyValues(v Value) ([]Value, *ThrowError) {
 			keys = append(keys, rt.newString(strconv.Itoa(i)))
 		}
 	}
-	for _, k := range o.ownKeys() {
+	elems, prev, sorted := len(keys), int64(-1), true
+	for n, k := range o.ownKeys() {
+		if elems > 0 && sorted {
+			if idx, isIdx := canonicalIndex(k); isIdx {
+				// An index with attributes of its own is a named slot, and still takes
+				// its place among the elements.
+				if n == 0 {
+					last, _ := canonicalIndex(rt.strGo(keys[elems-1]))
+					prev = int64(last)
+				}
+				sorted = int64(idx) > prev
+				prev = int64(idx)
+			}
+		}
 		keys = append(keys, rt.newString(k))
+	}
+	if !sorted {
+		sort.SliceStable(keys, func(i, j int) bool {
+			a, aIdx := canonicalIndex(rt.strGo(keys[i]))
+			b, bIdx := canonicalIndex(rt.strGo(keys[j]))
+			return aIdx && (!bIdx || a < b)
+		})
 	}
 	for _, off := range o.ownSymbolKeys() {
 		keys = append(keys, mkval(TSymbol, uint64(off)))
@@ -1157,7 +1180,8 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 	}
 
 	// Start from existing attrs (or all-false for a new property).
-	writable, enumerable, configurable := existing.writable, existing.enumerable, existing.configable
+	// An accessor being made a data property has no [[Writable]] to keep.
+	writable, enumerable, configurable := existing.writable && !existing.isAccessor, existing.enumerable, existing.configable
 	if hasW {
 		writable = rt.toBoolean(wV)
 	}

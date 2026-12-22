@@ -785,23 +785,20 @@ func (rt *Runtime) initIteratorHelpers() {
 		}, []Value{next, cb}, inner)
 		// flatMap's Return must also close the currently-open inner (mapper-result)
 		// iterator, not just the source (IteratorCloseAll over « inner, source »).
-		ho := rt.objPtr(helper)
-		rt.defMethod(ho, "return", 0, func(rt *Runtime, _ Value, args []Value) (Value, *ThrowError) {
-			if !done {
-				done = true
-				var pending *ThrowError
-				if inner[1] != 0 {
-					pending = rt.iteratorCloseE(inner[0])
-				}
-				if ce := rt.iteratorCloseE(this); ce != nil && pending == nil {
-					pending = ce
-				}
-				if pending != nil {
-					return mkundef(), pending
-				}
+		rt.objPtr(helper).ext.helper.close = func() *ThrowError {
+			if done {
+				return nil
 			}
-			return rt.genResult(arg(args, 0), true), nil
-		})
+			done = true
+			var pending *ThrowError
+			if inner[1] != 0 {
+				pending = rt.iteratorCloseE(inner[0])
+			}
+			if ce := rt.iteratorCloseE(this); ce != nil && pending == nil {
+				pending = ce
+			}
+			return pending
+		}
 		return helper, nil
 	})
 	rt.defMethod(proto, "reduce", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {

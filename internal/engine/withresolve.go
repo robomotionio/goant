@@ -24,7 +24,17 @@ const (
 	withFallbackGlobal = 0
 	withFallbackLocal  = 1
 	withFallbackUpval  = 2
+	// withFallbackVarEnv is a store that is not resolved at all: it is the
+	// VariableEnvironment's binding that is meant, whatever nearer object or
+	// binding has the name too. An Annex B block function copying itself out to
+	// its var is the case. It never reaches the walk.
+	withFallbackVarEnv = 3
 )
+
+// withDelLexical marks, in a WITH_DEL_VAR's name operand, a name the compiler
+// resolved to a lexical binding: when no with-object has it, there is a binding
+// and it cannot be deleted.
+const withDelLexical = 1 << 31
 
 // Flag bits in the byte that follows a WITH_GET_VAR's operands.
 const (
@@ -72,7 +82,7 @@ func (rt *Runtime) withScopeOf(chain []Value, name string) (obj Value, found boo
 // the marker withPutVar reads. hasBase says whether the caller should make room
 // for that base; it is a property of the flags byte, so both tiers know it
 // before the call.
-func (rt *Runtime) withGetVar(fn *svFunc, cl *closure, locals, chain []Value,
+func (rt *Runtime) withGetVar(strict bool, cl *closure, locals, chain []Value, varObj Value,
 	name string, flags byte, fbIndex int) (base, val Value, e *ThrowError) {
 
 	refMode := flags&withFlagRef != 0
@@ -99,7 +109,7 @@ func (rt *Runtime) withGetVar(fn *svFunc, cl *closure, locals, chain []Value,
 		if !still {
 			// The binding went away between HasBinding and GetBindingValue.
 			// Strict code throws; sloppy code reads undefined.
-			if fn.isStrict {
+			if strict {
 				return 0, 0, rt.referenceError(name + " is not defined")
 			}
 			return obj, mkundef(), nil
@@ -107,6 +117,11 @@ func (rt *Runtime) withGetVar(fn *svFunc, cl *closure, locals, chain []Value,
 		v, ge := rt.getField(obj, name)
 		if ge != nil {
 			return 0, 0, ge
+		}
+		if thisMode && obj == varObj {
+			// The variable object an eval declares on stands in for a declarative
+			// record, whose WithBaseObject is undefined.
+			return mkundef(), v, nil
 		}
 		return obj, v, nil
 	}
@@ -156,7 +171,7 @@ func (rt *Runtime) withGetVar(fn *svFunc, cl *closure, locals, chain []Value,
 }
 
 // withPutLexical writes through the fallback the compiler baked in.
-func (rt *Runtime) withPutLexical(fn *svFunc, cl *closure, locals []Value,
+func (rt *Runtime) withPutLexical(strict bool, cl *closure, locals []Value,
 	name string, fbKind byte, fbIndex int, val Value) *ThrowError {
 
 	switch fbKind {
@@ -175,10 +190,14 @@ func (rt *Runtime) withPutLexical(fn *svFunc, cl *closure, locals []Value,
 	default:
 		// A strict assignment to a name bound by no with-object and no lexical
 		// binding is an assignment to an undeclared global, and a ReferenceError.
-		if fn.isStrict && !rt.hasProp(rt.global, name) {
+		if strict && !rt.hasProp(rt.global, name) {
 			return rt.referenceError(name + " is not defined")
 		}
-		if !rt.setProp(rt.global, name, val) && fn.isStrict {
+		ok, e := rt.putGlobal(name, val)
+		if e != nil {
+			return e
+		}
+		if !ok && strict {
 			return rt.typeError("Cannot assign to read only property '" + name + "'")
 		}
 		return nil
@@ -190,12 +209,15 @@ func (rt *Runtime) withPutLexical(fn *svFunc, cl *closure, locals []Value,
 // In reference mode base is what the paired read produced, and the write goes
 // back through it rather than re-walking the chain — which is what makes a
 // compound assignment read and write the same binding.
-func (rt *Runtime) withPutVar(fn *svFunc, cl *closure, locals, chain []Value,
+func (rt *Runtime) withPutVar(strict bool, cl *closure, locals, chain []Value, varObj Value,
 	name string, flags byte, fbIndex int, base, val Value) *ThrowError {
 
+	if flags == withFallbackVarEnv {
+		return rt.setField(varObj, name, val)
+	}
 	if flags&withFlagRef != 0 {
 		if base.IsEmpty() {
-			return rt.withPutLexical(fn, cl, locals, name, flags&0x7f, fbIndex, val)
+			return rt.withPutLexical(strict, cl, locals, name, flags&0x7f, fbIndex, val)
 		}
 		// SetMutableBinding re-checks HasProperty: if the property was deleted
 		// between the reference's read and this write, a strict assignment is a
@@ -204,10 +226,10 @@ func (rt *Runtime) withPutVar(fn *svFunc, cl *closure, locals, chain []Value,
 		if he != nil {
 			return he
 		}
-		if !has && fn.isStrict {
+		if !has && strict {
 			return rt.referenceError(name + " is not defined")
 		}
-		return rt.setField(base, name, val)
+		return rt.withSet(base, name, val, strict)
 	}
 
 	obj, found, e := rt.withScopeOf(chain, name)
@@ -222,23 +244,35 @@ func (rt *Runtime) withPutVar(fn *svFunc, cl *closure, locals, chain []Value,
 		if se != nil {
 			return se
 		}
-		if !still && fn.isStrict {
+		if !still && strict {
 			return rt.referenceError(name + " is not defined")
 		}
-		return rt.setField(obj, name, val)
+		return rt.withSet(obj, name, val, strict)
 	}
-	return rt.withPutLexical(fn, cl, locals, name, flags&0x7f, fbIndex, val)
+	return rt.withPutLexical(strict, cl, locals, name, flags&0x7f, fbIndex, val)
+}
+
+// withSet is the Set(bindingObject, N, V, S) that ends SetMutableBinding: a
+// refused write is a TypeError in strict code and nothing at all in sloppy.
+func (rt *Runtime) withSet(obj Value, name string, val Value, strict bool) *ThrowError {
+	if strict {
+		return rt.setFieldThrow(obj, name, val)
+	}
+	return rt.setField(obj, name, val)
 }
 
 // withDelVar is `delete name` inside a with, which is the only delete whose
 // target is a binding rather than a property expression.
-func (rt *Runtime) withDelVar(chain []Value, name string) (bool, *ThrowError) {
+func (rt *Runtime) withDelVar(chain []Value, name string, lexical bool) (bool, *ThrowError) {
 	obj, found, e := rt.withScopeOf(chain, name)
 	if e != nil {
 		return false, e
 	}
 	if found {
 		return rt.deleteElement(obj, rt.internString(name))
+	}
+	if lexical {
+		return false, nil
 	}
 	// Not bound by a with-object: a global-object delete, which is false for a
 	// declared var or function and true for an implicit global or an absent name.

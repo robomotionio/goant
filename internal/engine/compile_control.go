@@ -466,6 +466,7 @@ func (c *compiler) compileForArray(n *Node, produceOp Opcode) {
 	// the object expression, and seed the loop variable with it.
 	if produceOp == OpForIn {
 		if init := forInVarInitializer(n.Left); init != nil {
+			nameAnonExpr(init, n.Left.Args[0].Left.Str)
 			c.compileExpr(init)
 			store()
 		}
@@ -684,11 +685,16 @@ func (c *compiler) forInStore(left *Node) (func(), []int) {
 			return nil, nil
 		}
 		name = binding.Str
+		if left.VarKind == VarVar {
+			if store := c.evalVarStore(name); store != nil {
+				return store, nil
+			}
+		}
 		// A `var` head binds globally only at true script top level; eval `var`
 		// bindings stay frame-local (matching compileVarDecl's asGlobal), so
 		// `eval("for (var a in obj) …")` in strict code does not route the store
 		// through an unresolvable global assignment.
-		if !(left.VarKind == VarVar && c.isScript && !c.isEval) {
+		if !(left.VarKind == VarVar && c.isScript && !c.isModule && (!c.isEval || c.evalVarGlobal)) {
 			var slot int
 			var lexSlots []int
 			if left.VarKind == VarLet || left.VarKind == VarConst {
@@ -947,6 +953,7 @@ func (c *compiler) checkCatchParamConflict(n *Node) {
 }
 
 func (c *compiler) compileCatchBody(n *Node) {
+	c.resetCompletion() // whatever the try block got to before throwing is gone
 	c.checkCatchParamConflict(n)
 	if n.CatchParam != nil && n.CatchParam.Kind == NIdent {
 		c.scopeDepth++

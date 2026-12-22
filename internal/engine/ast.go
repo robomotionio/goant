@@ -389,12 +389,13 @@ func scanCode(n *Node, want int) int {
 		// `eval` makes this call indirect, and a false positive costs one
 		// object allocation per call to a function that never uses it.
 		if l := n.Left; l != nil && l.Kind == NIdent && l.Str == "eval" {
-			found = want & scanDirectEval
+			// The string may mention `arguments`, and then it is a binding of this
+			// function's it borrows.
+			found = want & (scanDirectEval | scanArguments)
 			if want&scanInArrow != 0 {
-				// The string may mention what an arrow takes from the function around
-				// it, which has to have been bound there for the eval to borrow. (In
-				// the function's own code the eval is handed the frame's.)
-				found |= want & (scanNewTarget | scanArguments)
+				// Likewise the new.target an arrow takes from the function around it.
+				// (In the function's own code the eval is handed the frame's.)
+				found |= want & scanNewTarget
 			}
 		}
 	case NFunc:

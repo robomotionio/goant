@@ -848,6 +848,30 @@ func isInstanceMember(m *Node) bool {
 // the new instance and defined (DefineField — not [[Set]]). Called at base-ctor
 // entry and right after super() in a derived ctor.
 func (c *compiler) emitInstanceFieldInit() {
+	// The initializers are compiled into the constructor but are not in its scope:
+	// `class { x = y; constructor(y) {} }` means the y around the class. An arrow
+	// calling super() is inside the constructor too.
+	type hiddenLocal struct {
+		in *compiler
+		i  int
+	}
+	var hidden []hiddenLocal
+	for e := c; e != nil; e = e.enclosing {
+		for i := range e.locals {
+			if lv := &e.locals[i]; !lv.dead && borrowableName(lv.name) {
+				lv.dead = true
+				hidden = append(hidden, hiddenLocal{e, i})
+			}
+		}
+		if e.fn == nil || !e.fn.isArrow {
+			break
+		}
+	}
+	defer func() {
+		for _, h := range hidden {
+			h.in.locals[h.i].dead = false
+		}
+	}()
 	loadThis := func() {
 		if slot := c.resolveLocal("*this*"); slot >= 0 {
 			c.emitOpU16(OpGetLocal, uint16(slot))
@@ -915,8 +939,14 @@ func (c *compiler) emitInstanceFieldInit() {
 				c.inFieldInit = true
 				c.compileExpr(m.Right)
 				c.inFieldInit = false
+				if isAnonFuncDef(m.Right) {
+					c.emit(OpSetNameComp)
+				}
 			}
-			c.emit(OpPutElem)
+			// CreateDataPropertyOrThrow: defined, whatever setter is inherited.
+			c.emit(OpDefineMethodComp)
+			c.emitByte(3)
+			c.emit(OpPop)
 			continue
 		}
 		name, ok := propKeyName(m.Left)
@@ -1022,6 +1052,23 @@ func (c *compiler) compileClass(n *Node) {
 	savedStrict := c.fn.isStrict
 	c.fn.isStrict = true
 	defer func() { c.fn.isStrict = savedStrict }()
+	// What a sloppy function evaluates itself — the heritage and the computed keys —
+	// has to RUN strict as well, which its own instructions would not.
+	runStrict := false
+	if !savedStrict {
+		runStrict = n.Left != nil
+		for _, m := range n.Args {
+			runStrict = runStrict || m.Flags&fnComputed != 0
+		}
+	}
+	if runStrict {
+		c.emit(OpSpecialObj)
+		c.emitByte(6)
+		defer func() {
+			c.emit(OpSpecialObj)
+			c.emitByte(7)
+		}()
+	}
 
 	// Whether this class body needs a ClassPrivateEnvironment of its own (the
 	// OpSpecialObj kind 4/5 pair below): only if it declares private names.
@@ -1394,6 +1441,9 @@ func (c *compiler) compileClass(n *Node) {
 		c.emit(OpCallMethod) // [… , value]
 		c.emitU16(0)
 		if se.keySlot >= 0 {
+			if isAnonFuncDef(m.Right) {
+				c.emit(OpSetNameComp)
+			}
 			// CreateDataPropertyOrThrow on a computed key: a static field named
 			// "prototype" is a TypeError rather than a silent failure.
 			c.emit(OpDefineMethodComp)
@@ -1521,6 +1571,53 @@ func (c *compiler) compileOptionalChain(n *Node) {
 	}
 	c.emit(OpPop) // discard the guarded (nullish) value
 	c.emit(OpUndef)
+	c.patchJump(done)
+}
+
+// isOptionalChain reports whether n ends in an optional chain it is part of:
+// there is a `?.` on its spine, not shut off by parentheses.
+func isOptionalChain(n *Node) bool {
+	for first := true; n != nil; n, first = n.Left, false {
+		if !first && n.Flags&fnParen != 0 {
+			return false
+		}
+		switch n.Kind {
+		case NOptional:
+			return true
+		case NMember, NCall:
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// compileDeleteChain compiles `delete a?.b.c`. The last link names a property to
+// delete rather than to read, and a chain cut short is no Reference: true.
+func (c *compiler) compileDeleteChain(n *Node) {
+	if n.Kind == NCall || (n.Kind == NOptional && n.Right == nil) {
+		c.compileExpr(n) // ends in a call: evaluated, and there is nothing to delete
+		c.emit(OpPop)
+		c.emit(OpTrue)
+		return
+	}
+	var bail []int
+	c.compileChainLink(n.Left, &bail)
+	if n.Kind == NOptional {
+		c.emitGuard(&bail)
+	}
+	if n.Flags&1 != 0 {
+		c.compileExpr(n.Right)
+	} else {
+		c.emitConst(c.rt.internString(n.Right.Str))
+	}
+	c.emit(OpDelete)
+	done := c.emitJump(OpJmp)
+	for _, b := range bail {
+		c.patchJump(b)
+	}
+	c.emit(OpPop)
+	c.emit(OpTrue)
 	c.patchJump(done)
 }
 
@@ -1760,7 +1857,7 @@ func (c *compiler) compileTaggedTemplate(n *Node, tail bool) {
 // operand and resumes with the injected value; `yield* expr` (Flags==1) delegates
 // to another iterable, yielding each of its values in turn.
 func (c *compiler) compileYield(n *Node) {
-	if n.Flags == 1 {
+	if n.Flags&1 != 0 { // not equality: a parenthesized `(yield* x)` has fnParen too
 		c.compileYieldStar(n)
 		return
 	}

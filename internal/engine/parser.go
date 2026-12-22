@@ -1390,6 +1390,10 @@ func (p *parser) parseNew() *Node {
 		return p.mk(NEmpty)
 	}
 	n.Left = callee
+	if p.next() == TokOptionalChain {
+		p.errorf("Invalid optional chain in a new expression")
+		return p.mk(NEmpty)
+	}
 	if p.next() == TokLParen {
 		p.consume()
 		restoreNewArgs := p.allowIn()
@@ -3005,16 +3009,6 @@ func (p *parser) parseVarDecl(kind VarKind, allowUninitConst bool) *Node {
 
 // ---- import / export ----
 
-func (p *parser) skipImportStmt() *Node {
-	for p.next() != TokSemicolon && p.tok() != TokEOF {
-		p.consume()
-	}
-	if p.tok() == TokSemicolon {
-		p.consume()
-	}
-	return p.mk(NEmpty)
-}
-
 const (
 	importBindDefault   = 1 << 0
 	importBindNamespace = 1 << 1
@@ -3097,7 +3091,8 @@ func (p *parser) parseImportStmt() *Node {
 		p.expect(TokAs)
 		p.next()
 		if !isIdentLikeTok(p.tok()) {
-			return p.skipImportStmt()
+			p.unexpected()
+			return p.mk(NEmpty)
 		}
 		p.importDeclAddBinding(decl, "", p.tokIdentStr(), false, importBindNamespace)
 		p.consume()
@@ -3109,9 +3104,13 @@ func (p *parser) parseImportStmt() *Node {
 			if p.tok() == TokString {
 				importName = cookString(p.tokStr())
 				p.consume()
+				if p.next() != TokAs {
+					p.unexpected() // a string is no binding identifier
+					return p.mk(NEmpty)
+				}
 			} else if !(p.tok() >= TokIdentifier && p.tok() < TokIdentLikeEnd) {
-				p.consume()
-				continue
+				p.unexpected()
+				return p.mk(NEmpty)
 			} else {
 				importName = p.tokIdentStr()
 				p.consume()
@@ -3121,29 +3120,30 @@ func (p *parser) parseImportStmt() *Node {
 				p.consume()
 				p.next()
 				if !isIdentLikeTok(p.tok()) {
-					return p.skipImportStmt()
+					p.unexpected()
+					return p.mk(NEmpty)
 				}
 				localName = p.tokIdentStr()
 				p.consume()
 			}
 			p.importDeclAddBinding(decl, importName, localName, true, 0)
-			if p.next() == TokComma {
-				p.consume()
-				if p.next() == TokRBrace {
-					break
-				}
+			if p.next() != TokComma {
+				break
 			}
+			p.consume()
 		}
 		p.expect(TokRBrace)
 	}
 
 parseFrom:
 	if !sawClause {
-		return p.skipImportStmt()
+		p.unexpected()
+		return p.mk(NEmpty)
 	}
 	p.expect(TokFrom)
 	if p.next() != TokString {
-		return p.skipImportStmt()
+		p.unexpected()
+		return p.mk(NEmpty)
 	}
 	spec := p.mkStringFromTok()
 	p.consume()
@@ -3935,7 +3935,7 @@ func (p *parser) parseExprStmt() *Node {
 			if escIdent {
 				label.Str = escName
 			}
-			if isUntokenizedReservedWord(label.Str) {
+			if isUntokenizedReservedWord(label.Str) || p.lx.strict && isStrictReservedName(label.Str) {
 				p.errorf("Unexpected reserved word")
 				return label
 			}

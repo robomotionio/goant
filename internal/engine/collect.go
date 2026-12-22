@@ -942,6 +942,9 @@ func (rt *Runtime) markFrames(frames []vmFrame) {
 		rt.markValue(f.newTarget)
 		rt.markValue(f.pending)
 		rt.markValue(f.completed)
+		for i := range f.handlers {
+			rt.markValue(f.handlers[i].comp.value)
+		}
 	}
 }
 

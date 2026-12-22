@@ -338,6 +338,9 @@ func (rt *Runtime) initReflectBuiltin() {
 			}
 			return mkbool(ok), nil // Reflect returns the boolean status
 		}
+		if o.ta != nil && !rt.taFixedLength(o) {
+			return mkfalse(), nil // its length can still change
+		}
 		o.flags.extensible = false
 		return mktrue(), nil
 	})

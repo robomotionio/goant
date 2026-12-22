@@ -177,7 +177,7 @@ func (rt *Runtime) nameMethodFromKey(fn, k Value, prefix string) {
 			name = "[" + rt.strGo(desc) + "]"
 		}
 	} else {
-		name = rt.strGo(k)
+		name = rt.strGo(rt.toPropertyKeyValue(k)) // an index key arrives as a number
 	}
 	o.defineOwn("name", rt.newString(prefix+name), attrConfigurable)
 }
