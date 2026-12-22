@@ -72,16 +72,7 @@ func (rt *Runtime) targetOwnDesc(target, key Value) (ownDesc, bool) {
 	if o == nil {
 		return ownDesc{}, false
 	}
-	if key.IsSymbol() {
-		d := o.ownDescriptorSym(key.handle())
-		return d, d.exists
-	}
-	name, _ := rt.propKeyString(key)
-	if idx, ok := canonicalIndex(name); ok && rt.hasOwnIndex(target, o, idx) {
-		el, _ := rt.getElement(target, key)
-		return ownDesc{exists: true, value: el, writable: true, enumerable: true, configable: true}, true
-	}
-	d := o.ownDescriptor(name)
+	d := rt.ownDescOf(o, key)
 	return d, d.exists
 }
 

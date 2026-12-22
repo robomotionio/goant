@@ -178,6 +178,10 @@ func (rt *Runtime) initAtomics() {
 		if e != nil {
 			return mkundef(), e
 		}
+		// The coercion of the index may have detached the buffer or shrunk it.
+		if de := rt.atomicsRecheck(o, i); de != nil {
+			return mkundef(), de
+		}
 		v, _ := rt.taGet(o, i)
 		return v, nil
 	})

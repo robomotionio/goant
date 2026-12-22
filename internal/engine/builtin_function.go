@@ -164,8 +164,12 @@ func (rt *Runtime) initFunctionBuiltin() {
 		if nv, ok := o.getOwn("name"); ok && nv.IsString() {
 			name = rt.strGo(nv)
 		}
-		// Native functions render as "function name() { [native code] }".
+		// Native functions render as "function name() { [native code] }", when the
+		// name is one the NativeFunction grammar has a place for: "bound f" is not.
 		if o.native != nil || o.closure == 0 {
+			if !isNativeFunctionName(name) {
+				name = ""
+			}
 			return rt.newString("function " + name + "() { [native code] }"), nil
 		}
 		// User functions retain their source slice (ant Function.prototype.toString).
@@ -266,4 +270,20 @@ func (rt *Runtime) dynamicFunctionCtor(keyword string, defaultProto Value) nativ
 		}
 		return v, nil
 	}
+}
+
+// isNativeFunctionName reports whether a built-in's name can be written in the
+// NativeFunction production: a property name, which for a symbol is the bracketed
+// form, optionally after get or set.
+func isNativeFunctionName(name string) bool {
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "get "), "set ")
+	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		return !strings.Contains(name[1:len(name)-1], "]")
+	}
+	for i, c := range name {
+		if !(c == '$' || c == '_' || isUnicodeIDContinue(c)) || i == 0 && c >= '0' && c <= '9' {
+			return false
+		}
+	}
+	return true
 }

@@ -319,7 +319,9 @@ func (rt *Runtime) taCurrentLen(o *object) int {
 
 // taFixedLength implements IsTypedArrayFixedLength(O): a length-tracking view,
 // or any view over a resizable (non-shared) buffer, is NOT fixed length — its
-// [[PreventExtensions]] returns false, so it can be neither sealed nor frozen.
+// [[PreventExtensions]] returns false, so it can be neither sealed nor frozen. A
+// growable shared buffer never shrinks, so a view with a length of its own keeps
+// it.
 func (rt *Runtime) taFixedLength(o *object) bool {
 	t := o.ta
 	if t == nil {
@@ -329,7 +331,7 @@ func (rt *Runtime) taFixedLength(o *object) bool {
 		return false
 	}
 	b := t.bufPtr
-	return b == nil || !b.abResizable()
+	return b == nil || !b.abResizable() || b.abShared()
 }
 
 // validateTypedArray implements ValidateTypedArray(O): O must be a TypedArray
@@ -2119,6 +2121,20 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 					count = 0
 				}
 			}
+			// The same element type means the bytes are copied, not the values: a
+			// NaN keeps its payload. One at a time and upwards, which is what the
+			// result is when the species hands back a view of this very buffer.
+			if oo := rt.objPtr(out); count > 0 && oo != nil && oo.ta != nil && oo.ta.kind == o.ta.kind {
+				size := o.ta.size()
+				src := rt.taBytes(o.ta)[o.ta.byteOffset+start*size:]
+				dst := rt.taBytes(oo.ta)[oo.ta.byteOffset:]
+				n := min(count*size, len(src), rt.taCurrentLen(oo)*size)
+				rt.noteSharedMutationOf(oo)
+				for i := 0; i < n; i++ {
+					dst[i] = src[i]
+				}
+				return out, nil
+			}
 			for i := 0; i < count; i++ {
 				el, _ := rt.taGet(o, start+i)
 				if err := rt.setElement(out, mknum(float64(i)), el); err != nil {
@@ -2234,10 +2250,7 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 		}
 		return this, nil
 	})
-	m("set", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		if e := rt.taWriteImmutable(this); e != nil {
-			return mkundef(), e
-		}
+	setImpl := func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		o := rt.objPtr(this)
 		// targetOffset = ToIntegerOrInfinity(offset); a negative offset throws.
 		offN, e := rt.toNumber(arg(args, 1))
@@ -2327,6 +2340,17 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 			}
 		}
 		return mkundef(), nil
+	}
+	// Not through m: a detached receiver is only noticed after the offset has been
+	// coerced.
+	rt.defMethod(tp, "set", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+		if o := rt.objPtr(this); o == nil || o.ta == nil {
+			return mkundef(), rt.typeError("TypedArray.prototype.set called on an incompatible receiver")
+		}
+		if e := rt.taWriteImmutable(this); e != nil {
+			return mkundef(), e
+		}
+		return setImpl(rt, this, args)
 	})
 	m("sort", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		cmp := arg(args, 0)

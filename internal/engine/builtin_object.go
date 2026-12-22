@@ -259,17 +259,21 @@ func (rt *Runtime) initObjectBuiltin() {
 		if o == nil {
 			return mkundef(), nil
 		}
-		if o.proxy != nil {
-			return rt.proxyGetOwnPropertyDescriptor(o.proxy, arg(args, 1))
+		key, e := rt.toPropertyKey(arg(args, 1))
+		if e != nil {
+			return mkundef(), e
 		}
-		if key := arg(args, 1); key.IsSymbol() {
+		if o.proxy != nil {
+			return rt.proxyGetOwnPropertyDescriptor(o.proxy, key)
+		}
+		if key.IsSymbol() {
 			d := o.ownDescriptorSym(key.handle())
 			if !d.exists {
 				return mkundef(), nil
 			}
 			return rt.descriptorToObject(d), nil
 		}
-		name, e := rt.propKeyString(arg(args, 1))
+		name, e := rt.propKeyString(key)
 		if e != nil {
 			return mkundef(), e
 		}
@@ -382,7 +386,21 @@ func (rt *Runtime) initObjectBuiltin() {
 			if e != nil {
 				return mkundef(), e
 			}
-			key, e := rt.propKeyString(kv)
+			pk, e := rt.toPropertyKey(kv)
+			if e != nil {
+				return mkundef(), e
+			}
+			if pk.IsSymbol() {
+				grp, ok := ro.getOwnSymbol(pk.handle())
+				if !ok {
+					grp = rt.newArray()
+					ro.defineOwnSymbol(pk.handle(), grp, attrDefault)
+				}
+				g := rt.objPtr(grp)
+				rt.arraySet(g, g.arrLen, it)
+				continue
+			}
+			key, e := rt.propKeyString(pk)
 			if e != nil {
 				return mkundef(), e
 			}
@@ -746,8 +764,15 @@ func (rt *Runtime) enumerableOwnKeysE(v Value) ([]string, *ThrowError) {
 			keys = append(keys, strconv.Itoa(i))
 		}
 	}
-	keys = append(keys, o.ownKeysEnumerable()...)
-	return keys, nil
+	own := o.ownKeysEnumerable()
+	if v.Type() == TArr && len(keys) > 0 && len(own) > 0 {
+		// An index defined with attributes of its own is a named slot, and still
+		// takes its place among the others.
+		if _, isIdx := canonicalIndex(own[0]); isIdx {
+			return orderOwnKeys(append(keys, own...)), nil
+		}
+	}
+	return append(keys, own...), nil
 }
 
 // ownKeyValues returns an object's own property keys (string then symbol) as
@@ -1017,8 +1042,9 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		}
 	}
 	// A new property cannot be defined on a non-extensible object; a
-	// non-configurable existing property cannot be redefined.
-	if !existing.exists && !o.flags.extensible {
+	// non-configurable existing property cannot be redefined. (An array's length
+	// always exists, though it has no slot to be found in.)
+	if !existing.exists && !o.flags.extensible && !(name == "length" && obj.Type() == TArr) {
 		return rt.rejectDefine("Cannot define property, object is not extensible")
 	}
 	// A throwing accessor (or Proxy has/get trap) on the descriptor propagates;
@@ -1639,16 +1665,16 @@ func (rt *Runtime) sealObject(v Value, freeze bool) *ThrowError {
 		return nil
 	}
 	// SetIntegrityLevel begins with O.[[PreventExtensions]](), which a typed array
-	// over a resizable buffer answers false — and then, for "frozen", asks each
-	// integer-indexed element to become non-writable, which a typed array's
+	// over a resizable buffer answers false — and then asks each integer-indexed
+	// element to become non-configurable, which a typed array's
 	// [[DefineOwnProperty]] always rejects.
 	if o.ta != nil {
 		if !rt.taFixedLength(o) {
 			return rt.typeError("Cannot freeze or seal a TypedArray whose length can change")
 		}
 		o.flags.extensible = false
-		if freeze && rt.taCurrentLen(o) > 0 {
-			return rt.typeError("Cannot freeze a TypedArray with elements")
+		if rt.taCurrentLen(o) > 0 {
+			return rt.typeError("Cannot seal or freeze a TypedArray with elements")
 		}
 	}
 	o.flags.extensible = false
@@ -1728,6 +1754,23 @@ func (rt *Runtime) isSealedOrFrozenE(v Value, frozen bool) (bool, *ThrowError) {
 	// frozen, however many of them there are.
 	if frozen && rt.moduleNamespaces[o] && len(o.ownKeys()) > 0 {
 		return false, nil
+	}
+	// Elements have no shape slot to ask. A typed array's are always configurable;
+	// an array's are what sealing it made them.
+	if o.ta != nil && rt.taCurrentLen(o) > 0 {
+		return false, nil
+	}
+	if v.Type() == TArr {
+		if frozen && !o.flags.arrLenNonWritable {
+			return false, nil
+		}
+		if locked := o.flags.frozen || o.flags.sealed && !frozen; !locked {
+			for i := 0; i < len(o.arr) && i < int(o.arrLen); i++ {
+				if !o.arr[i].IsEmpty() {
+					return false, nil
+				}
+			}
+		}
 	}
 	for i := 0; i < o.shape.count(); i++ {
 		p := &o.shape.props[i]

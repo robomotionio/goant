@@ -1652,7 +1652,17 @@ func (rt *Runtime) arrIterNext(this Value) (Value, *ThrowError) {
 			}
 		}
 	}
-	n, _ := rt.lengthOf(st.src)
+	// A typed array is asked for its length directly; anything else for the
+	// property of that name.
+	var n int
+	if o := rt.objPtr(st.src); o != nil && o.ta != nil {
+		n = rt.taCurrentLen(o)
+	} else {
+		var e *ThrowError
+		if n, e = rt.lengthOf(st.src); e != nil {
+			return mkundef(), e
+		}
+	}
 	if st.index >= n {
 		st.done = true
 		return rt.genResult(mkundef(), true), nil

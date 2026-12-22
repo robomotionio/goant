@@ -406,17 +406,21 @@ func (rt *Runtime) initReflectBuiltin() {
 	})
 	rt.defMethod(ro, "construct", 2, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		fn := arg(args, 0)
-		if !rt.isCallable(fn) {
+		if !rt.isConstructorValue(fn) {
 			return mkundef(), rt.typeError("Reflect.construct target is not a constructor")
+		}
+		// newTarget defaults to the target when it is absent, not when it is
+		// undefined.
+		newTarget := fn
+		if len(args) > 2 {
+			if newTarget = args[2]; !rt.isConstructorValue(newTarget) {
+				return mkundef(), rt.typeError("Reflect.construct newTarget is not a constructor")
+			}
 		}
 		// Reflect.construct uses CreateListFromArrayLike, not the iterator protocol.
 		callArgs, e := rt.createListFromArrayLike(arg(args, 1))
 		if e != nil {
 			return mkundef(), e
-		}
-		newTarget := fn
-		if nt := arg(args, 2); !nt.IsUndefined() {
-			newTarget = nt
 		}
 		return rt.constructWithTarget(fn, callArgs, newTarget)
 	})

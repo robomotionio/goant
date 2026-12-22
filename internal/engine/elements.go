@@ -523,7 +523,7 @@ func (rt *Runtime) hasFieldSymbol(obj Value, sym uint32) bool {
 // ToPrimitive(string) so a boxed Symbol/String/Number becomes its primitive
 // (e.g. Object(sym) used as a key resolves to the symbol, not "Symbol(...)").
 func (rt *Runtime) toPropertyKey(key Value) (Value, *ThrowError) {
-	if !key.IsObjectType() {
+	if !key.IsObjectLike() {
 		return key, nil
 	}
 	return rt.toPrimitive(key, "string")

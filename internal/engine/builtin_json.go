@@ -954,7 +954,7 @@ func (rt *Runtime) jsonRevive(holder Value, key string, reviver Value, src *json
 		}
 		return nil
 	}
-	if val.IsObjectType() || val.Type() == TArr {
+	if val.IsObjectLike() {
 		if rt.isArrayValue(val) {
 			n, e := rt.lengthOf(val) // LengthOfArrayLike = ToLength(Get(val,"length"))
 			if e != nil {

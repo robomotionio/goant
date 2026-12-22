@@ -62,6 +62,13 @@ func (rt *Runtime) isUnscopable(obj Value, name string) (bool, *ThrowError) {
 }
 
 func (rt *Runtime) deleteElement(obj, key Value) (bool, *ThrowError) {
+	if key.IsObjectLike() && !obj.IsNullish() {
+		pk, e := rt.toPropertyKey(key)
+		if e != nil {
+			return false, e
+		}
+		key = pk
+	}
 	if rt.deferredNamespaces != nil && !key.IsSymbol() {
 		if o := rt.objPtr(obj); o != nil {
 			if e := rt.deferredAt(o, rt.strGo(key)); e != nil {

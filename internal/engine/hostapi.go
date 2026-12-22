@@ -67,6 +67,18 @@ func (rt *Runtime) EnableHostAPI() {
 		return realm.host262Object(), nil
 	}), attrWritable|attrConfigurable)
 
+	// gc(): a request, honoured at the next safepoint. A built-in is on the stack
+	// here, holding values no collection could see, so it cannot happen now; the
+	// next function entry or loop back edge is where it does. See collect.go.
+	g.defineOwn("gc", rt.newNativeFunc("gc", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+		rt.forEachRealm(func(r *Runtime) {
+			if r.gc.enabled {
+				r.gc.next = 1
+			}
+		})
+		return mkundef(), nil
+	}), attrWritable|attrConfigurable)
+
 	// $262: the object Test262 expects a host to provide. Every capability it
 	// names already exists on the global here; this gathers them under the name
 	// the suite looks for, which is what makes the cross-realm tests runnable
