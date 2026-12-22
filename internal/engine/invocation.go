@@ -184,8 +184,8 @@ func (inv *Invocation) Release() bool {
 	rt.agent.arrIterStates = nil
 	rt.agent.strIterStates = nil
 	rt.agent.regexpStrIterStates = nil
+	rt.agent.finRegistries = nil
 	rt.forEachRealm(func(r *Runtime) {
-		r.finRegistries = nil
 		r.moduleNamespaces = nil
 		r.natCaptures = nil
 		r.nativeDrivers = nil

@@ -69,6 +69,14 @@ type compiler struct {
 	// eval-frame local slot that the caller could never see.
 	evalVarDynamic bool
 
+	// annexBSkip holds the names of block functions in eval code that get no var
+	// (Annex B.3.3.3): it would conflict with a binding around the eval.
+	annexBSkip map[string]bool
+
+	// annexBCopy maps a block-level FunctionDeclaration to its block binding, for
+	// the copy to the var that evaluating the declaration makes (Annex B.3.3).
+	annexBCopy map[*Node]int
+
 	// inParamExpr is set while compiling a function's parameter default/destructuring
 	// expressions, whose evaluation scope is the parameter environment. A direct eval
 	// there in a non-arrow function may not var-declare `arguments` (the parameter
@@ -100,6 +108,9 @@ type compiler struct {
 	// withDepth > 0 inside a `with` block: unqualified names that would be
 	// globals must resolve dynamically against the with-object chain.
 	withDepth int
+	// withScopes is the block depth at which each of them was entered, innermost
+	// last: a lexical binding from deeper inside is nearer than the object.
+	withScopes []int
 
 	// inheritedWith is set when compiling a function nested (lexically) inside a
 	// `with` block. Unlike withDepth (the with-object is innermost, shadowing even
@@ -138,12 +149,18 @@ type compiler struct {
 	fieldKeys        map[*Node]int
 	pendingFieldKeys map[*Node]int
 
-	// staticSuper marks a static method / static block / static field initializer:
-	// its home object is the constructor, so `super.x` reads from the parent
-	// constructor (*superctor*) rather than the parent prototype (*superproto*).
-	// pendingStaticSuper hands the flag from compileClass to the child compiler.
-	staticSuper        bool
-	pendingStaticSuper bool
+	// fieldDecor numbers the decorated fields among classFields, and is nil when
+	// no element of the class is decorated; accessorKeys gives the local holding
+	// the key of an auto-accessor whose name is computed, by its storage field.
+	fieldDecor          map[*Node]int
+	pendingFieldDecor   map[*Node]int
+	accessorKeys        map[*Node]string
+	pendingAccessorKeys map[*Node]string
+
+	// sharedFieldInit marks a derived constructor whose fields are initialized by
+	// a function instead of in place, and fieldInitFn that function.
+	sharedFieldInit, pendingSharedInit bool
+	fieldInitFn, pendingFieldInitFn    bool
 
 	// classPrivateEnvs is a stack of private-name sets (each including the leading
 	// '#') for the class bodies currently being compiled by this compiler — a
@@ -358,9 +375,21 @@ func validateModuleExports(stmts []*Node) *SyntaxError {
 				return e
 			}
 		case s.Flags&exDecl != 0:
-			names := map[string]bool{}
-			moduleLocalNames(s.Left, names)
-			for n := range names {
+			// The BoundNames, with their duplicates: `export var a, a` declares one
+			// variable and exports the name twice.
+			var names []string
+			if s.Left.Kind == NVar {
+				for _, d := range s.Left.Args {
+					collectPatternNames(d.Left, &names)
+				}
+			} else {
+				set := map[string]bool{}
+				moduleLocalNames(s.Left, set)
+				for n := range set {
+					names = append(names, n)
+				}
+			}
+			for _, n := range names {
 				if e := add(n); e != nil {
 					return e
 				}
@@ -511,6 +540,15 @@ func (rt *Runtime) compileProgram(prog *Node, filename, source string, isEval, i
 		if e := rt.globalDeclarationInstantiation(prog, strict); e != nil {
 			return nil, e
 		}
+	} else if strict {
+		// Strict eval code has a variable environment of its own: its names are
+		// frame locals, declared before any function body that closes over them is
+		// compiled.
+		for name := range evalVarDeclaredNamesMode(prog.Args, true) {
+			if c.resolveLocal(name) < 0 {
+				c.addLocal(name, false)
+			}
+		}
 	} else if c.evalVarGlobal {
 		// Sloppy indirect eval: pre-create its var/function names on the global as
 		// CONFIGURABLE properties (unlike a script's non-configurable vars), so a
@@ -633,7 +671,7 @@ func (rt *Runtime) compileProgram(prog *Node, filename, source string, isEval, i
 					imported = "*" // `import * as ns`: the whole namespace
 				}
 				c.fn.moduleIndirect[exported] = indirectExport{
-					specifier: mi.specifier, importName: imported, deferred: mi.deferred}
+					specifier: mi.specifier, importName: imported, deferred: mi.deferred, source: mi.source}
 				break
 			}
 		}
@@ -820,6 +858,11 @@ func (c *compiler) compileStmt(n *Node) {
 				c.emitOpU16(OpSetLocal, uint16(c.completionSlot))
 			}
 			c.emit(OpPop)
+		} else if slot, ok := c.annexBCopy[n]; ok {
+			// Annex B.3.3: evaluating the declaration copies the block's binding out
+			// to the var.
+			c.emitOpU16(OpGetLocal, uint16(slot))
+			c.storeVarEnv(n.Str)
 		}
 		return
 	case NClass:
@@ -1047,28 +1090,14 @@ func (c *compiler) compileVarDecl(n *Node) {
 		}
 		name := decl.Left.Str
 		nameAnonExpr(decl.Right, name)
-		// Sloppy direct eval: a `var` naming an existing caller binding updates that
-		// binding in place (var hoisting into the caller's VariableEnvironment)
-		// rather than creating an eval-frame local that would shadow it. A strict
-		// eval has its own variable environment, so its `var` never leaks.
-		if n.VarKind == VarVar && c.borrowed != nil && !c.fn.isStrict {
-			uv := -1
-			if c.evalVarUpdatesBorrowed(name) {
-				uv = c.resolveBorrowed(name)
-			}
-			if uv >= 0 {
+		// Sloppy direct eval: EvalDeclarationInstantiation made the binding, in the
+		// caller's variable environment. A strict eval has its own, so its `var` is
+		// one of the eval frame's locals.
+		if n.VarKind == VarVar {
+			if store := c.evalVarStore(name); store != nil {
 				if decl.Right != nil {
 					c.compileExpr(decl.Right)
-					c.emitOpU16(OpPutUpval, uint16(uv))
-				}
-				continue
-			}
-			// A name the caller does not bind was created on its variable object by
-			// EvalDeclarationInstantiation; the initializer writes there.
-			if c.evalVarDynamic && c.resolveLocal(name) < 0 {
-				if decl.Right != nil {
-					c.compileExpr(decl.Right)
-					c.emitWithVar(OpWithPutVar, name)
+					store()
 				}
 				continue
 			}
@@ -1373,10 +1402,27 @@ func (c *compiler) compileNumberLiteral(d float64) {
 // a `with` (inheritedWith), the function's own locals are innermost and win — only
 // a free name (not a local of this function) routes against the captured objects.
 func (c *compiler) nameIsWithRouted(name string) bool {
-	if c.withDepth > 0 {
-		return true
+	// Outwards from here, whichever comes first: a binding, or an object that has
+	// to be asked at run time.
+	for e := c; e != nil; e = e.enclosing {
+		slot := e.resolveLocal(name)
+		if n := len(e.withScopes); n > 0 && !(slot >= 0 && e.locals[slot].blockScoped && e.locals[slot].depth > e.withScopes[n-1]) {
+			return true
+		}
+		if slot >= 0 {
+			return false
+		}
+		if e.fn != nil && e.fn.dynamicVars {
+			return true
+		}
+		if e.borrowed != nil {
+			if b, ok := e.borrowedBinding(name); ok && b.static {
+				return false
+			}
+			return e.inheritedWith
+		}
 	}
-	return c.inheritedWith && c.resolveLocal(name) < 0
+	return false
 }
 
 // storeKeepsStaticBinding reports whether a STORE to a with-routed name must
@@ -1436,7 +1482,9 @@ func (c *compiler) compileWith(n *Node) {
 	c.compileExpr(n.Left)
 	c.emit(OpEnterWith)
 	c.withDepth++
+	c.withScopes = append(c.withScopes, c.scopeDepth)
 	c.compileStmt(n.Body)
+	c.withScopes = c.withScopes[:len(c.withScopes)-1]
 	c.withDepth--
 	c.emit(OpExitWith)
 }
@@ -1620,7 +1668,21 @@ func binaryOpcode(t Token) (Opcode, bool) {
 // (delete of a variable) evaluate to true without effect in sloppy mode.
 func (c *compiler) compileDelete(n *Node) {
 	target := n.Right
-	if target != nil && target.Kind == NMember {
+	if isSuperMember(target) {
+		// A Super Reference is evaluated — `this` first, then a computed key — and
+		// deleting it is then always a ReferenceError.
+		if c.emitSuperRef(target) {
+			c.emit(OpPop)
+			c.emit(OpPop)
+			c.emit(OpPop)
+			c.emit(OpThrowError)
+			c.emitU32(uint32(c.constant(c.rt.internString("Unsupported reference to 'super'"))))
+			c.emitByte(1) // ReferenceError
+			c.emit(OpTrue)
+		}
+		return
+	}
+	if target != nil && target.Kind == NMember && !isOptionalChain(target) {
 		c.compileExpr(target.Left)
 		if target.Flags&1 != 0 {
 			c.compileExpr(target.Right)
@@ -1628,6 +1690,10 @@ func (c *compiler) compileDelete(n *Node) {
 			c.emitConst(c.rt.internString(target.Right.Str))
 		}
 		c.emit(OpDelete)
+		return
+	}
+	if target != nil && isOptionalChain(target) {
+		c.compileDeleteChain(target)
 		return
 	}
 	// `delete x` (unqualified reference): a resolvable environment binding
@@ -1665,9 +1731,12 @@ func (c *compiler) compileDelete(n *Node) {
 	// `delete x` inside a `with`: the name may be a with-object property, which is
 	// deleted from that object; otherwise it falls back to a global-object delete.
 	if target != nil && target.Kind == NIdent && c.nameIsWithRouted(target.Str) {
-		idx := c.constant(c.rt.internString(target.Str))
+		idx := uint32(c.constant(c.rt.internString(target.Str)))
+		if c.resolveLocal(target.Str) >= 0 || c.resolveUpvalue(target.Str) >= 0 {
+			idx |= withDelLexical
+		}
 		c.emit(OpWithDelVar)
-		c.emitU32(uint32(idx))
+		c.emitU32(idx)
 		return
 	}
 	// `delete <expression>` still EVALUATES the operand and then yields true,
@@ -1975,7 +2044,7 @@ func (c *compiler) compileAssign(n *Node) {
 		}
 		// Assignment to a const binding always throws a TypeError (in strict and
 		// sloppy code alike). The value stays on the stack (assignment is an expr).
-		if slot >= 0 && c.locals[slot].isConst {
+		if (slot >= 0 && c.locals[slot].isConst) || (uv >= 0 && c.upvalues[uv].isConst) {
 			c.emitConstAssignError()
 			return
 		}

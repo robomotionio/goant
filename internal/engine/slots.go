@@ -49,6 +49,7 @@ const (
 	slotMatchallDone
 	slotRawJSON           // a JSON.rawJSON object's [[RawJSON]] text (a String)
 	slotImmutableBuffer   // marks an ArrayBuffer's [[ArrayBufferIsImmutable]] slot
+	slotModuleSourceClass // a module source object's [[ModuleSourceClassName]] (a String)
 	slotWeakRefTarget     // a WeakRef's [[WeakRefTarget]] (also its brand)
 	slotErrorFrames       // an error's captured call sites (an Array of CallSite)
 	slotCallSite          // one CallSite's fields (an Array; see builtin_error_stack.go)
@@ -67,15 +68,15 @@ const (
 	slotSegIterPos        // a Segment iterator's position, in code units
 	slotIntlDurationOpts  // a DurationFormat's resolved options (a String)
 	slotIntlDateTimeOpts  // a DateTimeFormat's resolved options (a String)
-	// slotRealmGlobal marks a realm's %Function.prototype% with that realm's
-	// global object, and slotIntrinsicName marks an intrinsic prototype with the
-	// dotted path it is reachable at. Together they let
-	// GetPrototypeFromConstructor take the intrinsic from new.target's realm
-	// rather than from the running one, without a realm pointer on every
-	// function: a function's realm is the one whose %Function.prototype% it
-	// inherits from.
-	slotRealmGlobal
-	slotIntrinsicName
+	// The [[Iterated]] record of an Iterator.from wrapper: the iterator, and the
+	// next method read from it once.
+	slotIterated
+	slotIteratedNext
+	// slotIntrinsicIndex marks an intrinsic prototype with its position in
+	// Runtime.intrinsicProtos, which is the same in every realm. It is how
+	// GetPrototypeFromConstructor finds the counterpart belonging to
+	// new.target's realm.
+	slotIntrinsicIndex
 	// A Temporal object's payload. slotTemporalKind is its brand and says which
 	// of the eight it is; the numbered slots hold whatever that one needs (see
 	// builtin_temporal.go), which is at most a duration's ten fields.

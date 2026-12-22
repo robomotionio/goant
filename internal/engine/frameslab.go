@@ -66,6 +66,9 @@ type vmFrame struct {
 	// happen while one of these is the only reference to it.
 	pending   Value
 	completed Value
+	// handlers is the frame's handler stack as of the last safepoint: an executing
+	// finally body holds the completion it will resume in its own entry.
+	handlers []tryHandler
 }
 
 // slabMaxDepth bounds how deep the cache goes. Beyond it frames allocate

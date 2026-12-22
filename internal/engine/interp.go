@@ -215,7 +215,7 @@ func (rt *Runtime) jitResolveCallee(fnVal Value) (*svFunc, *closure) {
 		return e.fn, e.cl
 	}
 	o := rt.objPtr(fnVal)
-	if o == nil || o.native != nil || o.proxy != nil || !o.flags.isCallable {
+	if o == nil || o.native != nil || o.proxy != nil || !o.flags.isCallable || o.realm != rt.realmIdx {
 		return nil, nil
 	}
 	cl := o.clPtr
@@ -383,6 +383,7 @@ func (rt *Runtime) publishCompiledFrame(depth int) *vmFrame {
 	f.stack, f.withStack = nil, nil
 	f.varObj, f.newTarget = 0, 0
 	f.pending, f.completed = 0, 0
+	f.handlers = nil
 	return f
 }
 
@@ -438,6 +439,7 @@ func (rt *Runtime) runFrameBody(fn *svFunc, cl *closure, fnVal, thisVal Value, a
 		f.locals, f.stack, f.withStack = locals, stack, withStack
 		f.varObj, f.newTarget = varObj, newTarget
 		f.pending, f.completed = pendingThrow, comp.value
+		f.handlers = handlers
 	}
 	// The operand stack is a fixed-length buffer with an explicit pointer, not a
 	// slice that grows and shrinks. Reslicing wrote the whole slice header — and
@@ -535,6 +537,12 @@ func (rt *Runtime) runFrameBody(fn *svFunc, cl *closure, fnVal, thisVal Value, a
 		return -1
 	}
 
+	// strict is the strictness of the code running, which is the function's except
+	// inside a class definition: that is strict code wherever it stands, and its
+	// heritage and computed keys run in the enclosing function's frame
+	// (OpSpecialObj kinds 6 and 7).
+	var strict bool
+
 restart:
 	// A tail callee is a fresh function in a reused frame, so whatever the
 	// caller's dealings with the tier were, they are not this one's.
@@ -542,7 +550,8 @@ restart:
 	// OrdinaryCallBindThis for a non-strict function: a nullish `this` becomes the
 	// global object, and a primitive `this` is boxed via ToObject. Strict
 	// functions keep `this` as-is (strict.this-undefined-in-function).
-	rt.frameStrict = fn.isStrict
+	strict = fn.isStrict
+	rt.frameStrict = strict
 	if !fn.isStrict {
 		if thisVal.IsNullish() {
 			thisVal = rt.global
@@ -750,6 +759,15 @@ running:
 			push(arr)
 			ip++
 		case OpIterCall:
+			if code[ip+1] == 1 {
+				// The other half of the protocol: what next() returned, checked.
+				if !peek().IsObjectLike() {
+					thrown = rt.typeError("iterator result is not an object")
+					goto unwind
+				}
+				ip += 2
+				continue
+			}
 			// Pop the source, push its (live) sync iterator. The lazy for-of loop
 			// drives it with iter.next() and closes it on break.
 			it, e := rt.getSyncIterator(pop())
@@ -771,7 +789,13 @@ running:
 			// non-callable method, a throw, or a non-Object result — does not
 			// override the in-flight throw.
 			iter := pop()
-			suppress := comp.kind == compThrow
+			//
+			// That completion is with the finally body executing now, if there is one.
+			pend := comp
+			if n := len(handlers); n > 0 && handlers[n-1].kind == hFinally {
+				pend = handlers[n-1].comp
+			}
+			suppress := pend.kind == compThrow
 			if iter.IsObjectType() {
 				rf, e := rt.getField(iter, "return")
 				switch {
@@ -844,7 +868,7 @@ running:
 			// shared with the compiled tier rather than written twice.
 			name := fn.constNames[readU32(code, ip+1)]
 			flags := code[ip+7]
-			base, wv, we := rt.withGetVar(fn, cl, locals, withStack, name, flags, int(readU16(code, ip+5)))
+			base, wv, we := rt.withGetVar(strict, cl, locals, withStack, varObj, name, flags, int(readU16(code, ip+5)))
 			if we != nil {
 				thrown = we
 				goto unwind
@@ -864,7 +888,7 @@ running:
 			if flags&withFlagRef != 0 {
 				wbase = pop()
 			}
-			if we := rt.withPutVar(fn, cl, locals, withStack, name, flags,
+			if we := rt.withPutVar(strict, cl, locals, withStack, varObj, name, flags,
 				int(readU16(code, ip+5)), wbase, wval); we != nil {
 				thrown = we
 				goto unwind
@@ -874,7 +898,8 @@ running:
 			}
 			ip += 8
 		case OpWithDelVar:
-			wok, we := rt.withDelVar(withStack, fn.constNames[readU32(code, ip+1)])
+			wnm := readU32(code, ip+1)
+			wok, we := rt.withDelVar(withStack, fn.constNames[wnm&^withDelLexical], wnm&withDelLexical != 0)
 			if we != nil {
 				thrown = we
 				goto unwind
@@ -944,13 +969,18 @@ running:
 				// the constructor) captures the chain, which is what gives each
 				// evaluation of the same class body its own Private Names — while a
 				// nested class body still reaches the enclosing class's names.
-				rt.privEnvSeq++
-				privEnv = &privScope{tag: rt.privEnvSeq, parent: privEnv}
+				rt.agent.privEnvSeq++
+				privEnv = &privScope{tag: rt.agent.privEnvSeq, parent: privEnv}
 			case 5:
 				// Leave a class body.
 				if privEnv != nil {
 					privEnv = privEnv.parent
 				}
+			case 6:
+				// Enter the parts of a class definition a sloppy function evaluates.
+				strict, rt.frameStrict = true, true
+			case 7:
+				strict, rt.frameStrict = fn.isStrict, fn.isStrict
 			default:
 				push(mkundef())
 			}
@@ -1017,6 +1047,9 @@ running:
 			push(a)
 			push(obj)
 			push(a)
+			ip++
+		case OpSwap:
+			stack[sp-1], stack[sp-2] = stack[sp-2], stack[sp-1]
 			ip++
 		case OpSwapUnder:
 			// a b c -> b a c (swap the two values UNDER the top one)
@@ -1087,7 +1120,7 @@ running:
 						thrown = rt.typeError("Cannot initialize private field " + privDisplay(name) + " twice on the same object")
 						goto unwind
 					}
-				} else if o.proxy != nil || !o.flags.extensible {
+				} else if o.proxy != nil || !o.flags.extensible || peek().Type() == TArr || peek().Type() == TTypedArray {
 					// A field / object-literal property is installed with
 					// CreateDataPropertyOrThrow. For a Proxy receiver this must fire the
 					// defineProperty trap, and for a non-extensible/frozen target adding
@@ -1223,7 +1256,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property '" + name + "'")
 				goto unwind
 			}
@@ -1257,7 +1290,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property")
 				goto unwind
 			}
@@ -1370,12 +1403,16 @@ running:
 				ip += 5
 				continue
 			}
-			if fn.isStrict && !rt.hasProp(rt.global, name) {
+			if strict && !rt.hasProp(rt.global, name) {
 				thrown = rt.referenceError(name + " is not defined")
 				goto unwind
 			}
-			ok := rt.setProp(rt.global, name, val)
-			if !ok && fn.isStrict {
+			ok, e := rt.putGlobal(name, val)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only property '" + name + "'")
 				goto unwind
 			}
@@ -1409,7 +1446,10 @@ running:
 				// throws, even though the reference resolved.
 				thrown = rt.referenceError(pcName + " is not defined")
 				goto unwind
-			} else if !rt.setProp(rt.global, pcName, pcVal) {
+			} else if ok, e := rt.putGlobal(pcName, pcVal); e != nil {
+				thrown = e
+				goto unwind
+			} else if !ok {
 				thrown = rt.typeError("Cannot assign to read only property '" + pcName + "'")
 				goto unwind
 			}
@@ -1525,7 +1565,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot assign to read only super property")
 				goto unwind
 			}
@@ -1557,10 +1597,18 @@ running:
 				rt.setMethodHome(stack[sp-1], stack[sp-2])
 			}
 			ip++
+		case OpGetProto:
+			p, e := rt.getPrototypeOfValue(pop())
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			push(p)
+			ip++
 		case OpGetSuper:
 			// Push the [[Prototype]] of the current object-literal method's
 			// HomeObject — the base for a super-property lookup outside a class.
-			var base Value
+			base := mknull()
 			if cl != nil && cl.home.IsObjectType() {
 				p, e := rt.getPrototypeOfValue(cl.home)
 				if e != nil {
@@ -1571,6 +1619,17 @@ running:
 			}
 			push(base)
 			ip++
+		case OpDecorate:
+			pops, v, leaves, e := rt.decorate(code[ip+1], code[ip+2], stack[:sp], privEnv)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			sp -= pops
+			if leaves {
+				push(v)
+			}
+			ip += 3
 		case OpSetNameComp:
 			// [key, func] (unchanged): NamedEvaluation for an anonymous function or
 			// class in a computed property — set func.name from the property key
@@ -1598,11 +1657,11 @@ running:
 			entries := pop()
 			var completion Value
 			if op == OpUsingDisposeAsync {
-				completion = rt.disposeEntriesAsync(entries, mkundef())
+				completion = rt.disposeEntriesAsync(entries, tEmpty)
 			} else {
-				completion = rt.disposeEntries(entries, mkundef())
+				completion = rt.disposeEntries(entries, tEmpty)
 			}
-			if !completion.IsUndefined() {
+			if !completion.IsEmpty() { // undefined can be thrown too
 				thrown = &ThrowError{Value: completion, rt: rt}
 				goto unwind
 			}
@@ -1682,19 +1741,30 @@ running:
 			}
 			ip++
 		case OpImportSource:
-			// import.source() asks for the module's source rather than its
-			// namespace. This engine has no source phase, so the honest answer
-			// is a rejected promise -- handing back the namespace instead
-			// would be a different module object wearing the right shape. The
-			// specifier is still coerced first, because that is observable.
-			pop() // options
-			specifier := pop()
-			if _, e := rt.toStringValue(specifier); e != nil {
+			// import.source(spec, options): a dynamic import that settles with the
+			// module's source.
+			srcOptions := pop()
+			srcSpec := pop()
+			switch spec, e := rt.toStringValue(srcSpec); {
+			case e != nil:
 				push(rt.rejectedPromise(e.Value))
-			} else {
-				push(rt.rejectedPromise(rt.syntaxError(
-					"import.source is not supported: this module has no source phase").Value))
+			default:
+				typ, oe := rt.validateImportOptions(srcOptions)
+				if oe != nil {
+					push(rt.rejectedPromise(oe.Value))
+				} else {
+					push(rt.importModuleSourceDynamic(joinModuleKey(rt.strGo(spec), typ), fn.filename))
+				}
 			}
+			ip++
+		case OpImportSourceSync:
+			spec := pop()
+			src, e := rt.importModuleSource(rt.strGo(spec), fn.filename)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			push(src)
 			ip++
 		case OpImportSync:
 			// Static import: load the requested module and leave its namespace
@@ -1756,7 +1826,7 @@ running:
 				thrown = e
 				goto unwind
 			}
-			if !ok && fn.isStrict {
+			if !ok && strict {
 				thrown = rt.typeError("Cannot delete property of a non-configurable object")
 				goto unwind
 			}
@@ -2118,10 +2188,10 @@ running:
 			push(resumed)
 			ip++
 		case OpTryPush:
-			handlers = append(handlers, tryHandler{kind: hTry, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hTry, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict})
 			ip += 5
 		case OpTryPushFinally:
-			handlers = append(handlers, tryHandler{kind: hTryFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hTryFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict})
 			ip += 5
 		case OpTryPop:
 			// Pop the innermost catch / try-finally handler (skipping any executing
@@ -2141,7 +2211,9 @@ running:
 		case OpFinally:
 			// Enter a finally body: install a finally handler whose landing is the
 			// code after OP_FINALLY_RET (the normal-completion continuation).
-			handlers = append(handlers, tryHandler{kind: hFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv})
+			handlers = append(handlers, tryHandler{kind: hFinally, catchIP: int(readU32(code, ip+1)), stackDepth: sp, privEnv: privEnv, strict: strict, comp: comp})
+			comp = completion{}
+			syncFrame()
 			ip += 5
 		case OpFinallyDiscard:
 			// Leave a finally body abnormally (break/continue): drop its handler and
@@ -2156,6 +2228,7 @@ running:
 			landing := ip + 1
 			if len(handlers) > 0 && handlers[len(handlers)-1].kind == hFinally {
 				landing = handlers[len(handlers)-1].catchIP
+				comp = handlers[len(handlers)-1].comp
 				handlers = handlers[:len(handlers)-1]
 			}
 			switch comp.kind {
@@ -2316,7 +2389,7 @@ running:
 				// Not the intrinsic after all: an ordinary call, and in tail position a
 				// proper one — reuse this frame exactly as OpTailCall does.
 				if evalTail {
-					if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil {
+					if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil && o.realm == rt.realmIdx {
 						if cl2 := o.clPtr; cl2 != nil &&
 							!cl2.fn.isGenerator && !cl2.fn.isAsync && !cl2.fn.isClassCtor {
 							closeAll()
@@ -2366,7 +2439,7 @@ running:
 			if op == OpTailCallMethod {
 				tailThis = pop()
 			}
-			if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil {
+			if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil && o.realm == rt.realmIdx {
 				if cl2 := o.clPtr; cl2 != nil &&
 					!cl2.fn.isGenerator && !cl2.fn.isAsync && !cl2.fn.isClassCtor {
 					closeAll()
@@ -2386,17 +2459,8 @@ running:
 			// is [[Construct]]ed with the derived class's new.target, and the result
 			// becomes `this` (the compiler stores it into *this*).
 			argsArr := pop()
-			// GetSuperConstructor: the [[Prototype]] of the running constructor. A
-			// class constructor is never a proxy, so reading it here — after
-			// ArgumentListEvaluation, which the spec performs first — is not
-			// observable, and the IsConstructor check that follows is in order.
-			classCtor := pop()
+			superctor := pop()
 			superNewTarget := pop()
-			superctor, sce := rt.getPrototypeOfValue(classCtor)
-			if sce != nil {
-				thrown = sce
-				goto unwind
-			}
 			if !rt.isConstructorValue(superctor) {
 				thrown = rt.typeError("Super constructor is not a constructor")
 				goto unwind
@@ -2565,6 +2629,7 @@ running:
 				}
 				sp = h.stackDepth
 				privEnv = h.privEnv
+				strict, rt.frameStrict = h.strict, h.strict
 				if h.kind == hTryFinally {
 					// Run the finally with the throw pending; OP_FINALLY_RET re-raises.
 					comp = completion{kind: compThrow, value: thrown.Value}
@@ -2608,6 +2673,11 @@ type tryHandler struct {
 	catchIP    int        // landing ip (catch tag, finally entry, or post-finally)
 	stackDepth int        // stack length to restore on entry
 	privEnv    *privScope // class private environment to restore on entry
+	strict     bool       // strictness to restore on entry (see the strict local)
+	// comp is, for an executing finally body, the completion it was entered with.
+	// It belongs to the body rather than to the frame because the body can hold
+	// another try/finally, whose own completions come and go meanwhile.
+	comp completion
 }
 
 // handler kinds (ant SV_HANDLER_*).

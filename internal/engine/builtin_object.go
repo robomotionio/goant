@@ -1,6 +1,9 @@
 package engine
 
-import "strconv"
+import (
+	"sort"
+	"strconv"
+)
 
 // Object constructor + Object.prototype (ant ant.c object sections /
 // builtin_object). The prototype root's methods (toString/valueOf/
@@ -259,17 +262,21 @@ func (rt *Runtime) initObjectBuiltin() {
 		if o == nil {
 			return mkundef(), nil
 		}
-		if o.proxy != nil {
-			return rt.proxyGetOwnPropertyDescriptor(o.proxy, arg(args, 1))
+		key, e := rt.toPropertyKey(arg(args, 1))
+		if e != nil {
+			return mkundef(), e
 		}
-		if key := arg(args, 1); key.IsSymbol() {
+		if o.proxy != nil {
+			return rt.proxyGetOwnPropertyDescriptor(o.proxy, key)
+		}
+		if key.IsSymbol() {
 			d := o.ownDescriptorSym(key.handle())
 			if !d.exists {
 				return mkundef(), nil
 			}
 			return rt.descriptorToObject(d), nil
 		}
-		name, e := rt.propKeyString(arg(args, 1))
+		name, e := rt.propKeyString(key)
 		if e != nil {
 			return mkundef(), e
 		}
@@ -382,7 +389,21 @@ func (rt *Runtime) initObjectBuiltin() {
 			if e != nil {
 				return mkundef(), e
 			}
-			key, e := rt.propKeyString(kv)
+			pk, e := rt.toPropertyKey(kv)
+			if e != nil {
+				return mkundef(), e
+			}
+			if pk.IsSymbol() {
+				grp, ok := ro.getOwnSymbol(pk.handle())
+				if !ok {
+					grp = rt.newArray()
+					ro.defineOwnSymbol(pk.handle(), grp, attrDefault)
+				}
+				g := rt.objPtr(grp)
+				rt.arraySet(g, g.arrLen, it)
+				continue
+			}
+			key, e := rt.propKeyString(pk)
 			if e != nil {
 				return mkundef(), e
 			}
@@ -746,8 +767,15 @@ func (rt *Runtime) enumerableOwnKeysE(v Value) ([]string, *ThrowError) {
 			keys = append(keys, strconv.Itoa(i))
 		}
 	}
-	keys = append(keys, o.ownKeysEnumerable()...)
-	return keys, nil
+	own := o.ownKeysEnumerable()
+	if v.Type() == TArr && len(keys) > 0 && len(own) > 0 {
+		// An index defined with attributes of its own is a named slot, and still
+		// takes its place among the others.
+		if _, isIdx := canonicalIndex(own[0]); isIdx {
+			return orderOwnKeys(append(keys, own...)), nil
+		}
+	}
+	return append(keys, own...), nil
 }
 
 // ownKeyValues returns an object's own property keys (string then symbol) as
@@ -779,8 +807,28 @@ func (rt *Runtime) ownKeyValues(v Value) ([]Value, *ThrowError) {
 			keys = append(keys, rt.newString(strconv.Itoa(i)))
 		}
 	}
-	for _, k := range o.ownKeys() {
+	elems, prev, sorted := len(keys), int64(-1), true
+	for n, k := range o.ownKeys() {
+		if elems > 0 && sorted {
+			if idx, isIdx := canonicalIndex(k); isIdx {
+				// An index with attributes of its own is a named slot, and still takes
+				// its place among the elements.
+				if n == 0 {
+					last, _ := canonicalIndex(rt.strGo(keys[elems-1]))
+					prev = int64(last)
+				}
+				sorted = int64(idx) > prev
+				prev = int64(idx)
+			}
+		}
 		keys = append(keys, rt.newString(k))
+	}
+	if !sorted {
+		sort.SliceStable(keys, func(i, j int) bool {
+			a, aIdx := canonicalIndex(rt.strGo(keys[i]))
+			b, bIdx := canonicalIndex(rt.strGo(keys[j]))
+			return aIdx && (!bIdx || a < b)
+		})
 	}
 	for _, off := range o.ownSymbolKeys() {
 		keys = append(keys, mkval(TSymbol, uint64(off)))
@@ -961,7 +1009,11 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		return rt.typeError("Object.defineProperty called on non-object")
 	}
 	if o.proxy != nil {
-		return rt.proxyDefineProperty(o.proxy, key, descVal)
+		desc, e := rt.normalizeDescriptor(descVal)
+		if e != nil {
+			return e
+		}
+		return rt.proxyDefineProperty(o.proxy, key, desc)
 	}
 	// Integer-indexed exotic [[DefineOwnProperty]]: any canonical numeric key is
 	// an element key, defined through the buffer and never as an ordinary named
@@ -1013,8 +1065,9 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		}
 	}
 	// A new property cannot be defined on a non-extensible object; a
-	// non-configurable existing property cannot be redefined.
-	if !existing.exists && !o.flags.extensible {
+	// non-configurable existing property cannot be redefined. (An array's length
+	// always exists, though it has no slot to be found in.)
+	if !existing.exists && !o.flags.extensible && !(name == "length" && obj.Type() == TArr) {
 		return rt.rejectDefine("Cannot define property, object is not extensible")
 	}
 	// A throwing accessor (or Proxy has/get trap) on the descriptor propagates;
@@ -1127,7 +1180,8 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 	}
 
 	// Start from existing attrs (or all-false for a new property).
-	writable, enumerable, configurable := existing.writable, existing.enumerable, existing.configable
+	// An accessor being made a data property has no [[Writable]] to keep.
+	writable, enumerable, configurable := existing.writable && !existing.isAccessor, existing.enumerable, existing.configable
 	if hasW {
 		writable = rt.toBoolean(wV)
 	}
@@ -1154,7 +1208,7 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		resultIsAccessor := hasGet || hasSet || (existing.exists && existing.isAccessor && !hasVal && !hasW)
 		if resultIsAccessor || !writable {
 			if _, isIdx := canonicalIndex(name); isIdx {
-				rt.indexedProtoIntercept = true
+				rt.noteIndexedIntercept()
 			}
 		}
 	}
@@ -1415,37 +1469,80 @@ func (rt *Runtime) descriptorToObject(d ownDesc) Value {
 	return obj
 }
 
-// completeDescriptor round-trips a user descriptor object through
-// ToPropertyDescriptor + CompletePropertyDescriptor + FromPropertyDescriptor,
-// yielding a fresh object with every field present (absent fields defaulted).
-func (rt *Runtime) completeDescriptor(desc Value) Value {
-	has := func(name string) bool { return rt.hasProp(desc, name) }
-	get := func(name string) Value { v, _ := rt.getField(desc, name); return v }
-	isAccessor := has("get") || has("set")
-	var d ownDesc
-	d.isAccessor = isAccessor
-	if isAccessor {
-		if has("get") {
-			d.getter = get("get")
-		} else {
-			d.getter = mkundef()
-		}
-		if has("set") {
-			d.setter = get("set")
-		} else {
-			d.setter = mkundef()
-		}
-	} else {
-		if has("value") {
-			d.value = get("value")
-		} else {
-			d.value = mkundef()
-		}
-		d.writable = has("writable") && rt.toBoolean(get("writable"))
+// normalizeDescriptor round-trips a user descriptor object through
+// ToPropertyDescriptor + FromPropertyDescriptor: the fields it has, read once
+// each in the specified order (observable through a getter or a Proxy), checked,
+// and put on a fresh ordinary object that nothing can observe being read again.
+func (rt *Runtime) normalizeDescriptor(desc Value) (Value, *ThrowError) {
+	if !desc.IsObjectLike() {
+		return mkundef(), rt.typeError("Property description must be an object")
 	}
-	d.enumerable = has("enumerable") && rt.toBoolean(get("enumerable"))
-	d.configable = has("configurable") && rt.toBoolean(get("configurable"))
-	return rt.descriptorToObject(d)
+	var vals [6]Value
+	var has [6]bool
+	for i, name := range [6]string{"enumerable", "configurable", "value", "writable", "get", "set"} {
+		h, e := rt.hasPropE(desc, name)
+		if e != nil {
+			return mkundef(), e
+		}
+		if !h {
+			continue
+		}
+		v, e := rt.getField(desc, name)
+		if e != nil {
+			return mkundef(), e
+		}
+		switch i {
+		case 0, 1, 3:
+			v = mkbool(rt.toBoolean(v))
+		case 4, 5:
+			if !v.IsUndefined() && !rt.isCallable(v) {
+				return mkundef(), rt.typeError("Getter and setter must be functions")
+			}
+		}
+		vals[i], has[i] = v, true
+	}
+	if (has[4] || has[5]) && (has[2] || has[3]) {
+		return mkundef(), rt.typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+	}
+	out := rt.newPlainObject()
+	o := rt.objPtr(out)
+	for _, f := range [6]struct {
+		i    int
+		name string
+	}{{2, "value"}, {3, "writable"}, {4, "get"}, {5, "set"}, {0, "enumerable"}, {1, "configurable"}} {
+		if has[f.i] {
+			o.defineOwn(f.name, vals[f.i], attrDefault)
+		}
+	}
+	return out, nil
+}
+
+// completeDescriptor is normalizeDescriptor followed by
+// CompletePropertyDescriptor: a fresh object with every field present, absent
+// ones defaulted.
+func (rt *Runtime) completeDescriptor(desc Value) (Value, *ThrowError) {
+	desc, e := rt.normalizeDescriptor(desc)
+	if e != nil {
+		return mkundef(), e
+	}
+	do := rt.objPtr(desc)
+	get := func(name string) Value {
+		if v, ok := do.getOwn(name); ok {
+			return v
+		}
+		return mkundef()
+	}
+	_, g := do.getOwn("get")
+	_, st := do.getOwn("set")
+	return rt.descriptorToObject(ownDesc{
+		isAccessor: g || st,
+		getter:     get("get"),
+		setter:     get("set"),
+		value:      get("value"),
+		writable:   rt.toBoolean(get("writable")),
+		enumerable: rt.toBoolean(get("enumerable")),
+		configable: rt.toBoolean(get("configurable")),
+	}), nil
 }
 
 func (rt *Runtime) makeDataDescriptor(v Value, w, e, c bool) Value {
@@ -1592,16 +1689,16 @@ func (rt *Runtime) sealObject(v Value, freeze bool) *ThrowError {
 		return nil
 	}
 	// SetIntegrityLevel begins with O.[[PreventExtensions]](), which a typed array
-	// over a resizable buffer answers false — and then, for "frozen", asks each
-	// integer-indexed element to become non-writable, which a typed array's
+	// over a resizable buffer answers false — and then asks each integer-indexed
+	// element to become non-configurable, which a typed array's
 	// [[DefineOwnProperty]] always rejects.
 	if o.ta != nil {
 		if !rt.taFixedLength(o) {
 			return rt.typeError("Cannot freeze or seal a TypedArray whose length can change")
 		}
 		o.flags.extensible = false
-		if freeze && rt.taCurrentLen(o) > 0 {
-			return rt.typeError("Cannot freeze a TypedArray with elements")
+		if rt.taCurrentLen(o) > 0 {
+			return rt.typeError("Cannot seal or freeze a TypedArray with elements")
 		}
 	}
 	o.flags.extensible = false
@@ -1681,6 +1778,23 @@ func (rt *Runtime) isSealedOrFrozenE(v Value, frozen bool) (bool, *ThrowError) {
 	// frozen, however many of them there are.
 	if frozen && rt.moduleNamespaces[o] && len(o.ownKeys()) > 0 {
 		return false, nil
+	}
+	// Elements have no shape slot to ask. A typed array's are always configurable;
+	// an array's are what sealing it made them.
+	if o.ta != nil && rt.taCurrentLen(o) > 0 {
+		return false, nil
+	}
+	if v.Type() == TArr {
+		if frozen && !o.flags.arrLenNonWritable {
+			return false, nil
+		}
+		if locked := o.flags.frozen || o.flags.sealed && !frozen; !locked {
+			for i := 0; i < len(o.arr) && i < int(o.arrLen); i++ {
+				if !o.arr[i].IsEmpty() {
+					return false, nil
+				}
+			}
+		}
 	}
 	for i := 0; i < o.shape.count(); i++ {
 		p := &o.shape.props[i]

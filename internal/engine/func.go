@@ -79,20 +79,12 @@ type svFunc struct {
 	moduleHoistFn *svFunc
 	startIP       int
 	isMethod      bool // concise method / getter / setter: no [[Construct]], no .prototype
-	// isClassElement marks a class constructor / method / accessor / static block:
-	// its `super` resolves via the class's captured *superproto* / *superctor*
-	// bindings, distinguishing it from an object-literal method (whose super uses
-	// a runtime [[HomeObject]]). Without this a *superproto* local left in an
-	// enclosing scope by a sibling class would be mistaken for a super binding.
+	// isClassElement marks a class constructor, static block or static field
+	// initializer: code where `super` is available without it being a method.
 	isClassElement bool
-	// classIsDerived marks a class element whose class has a heritage (`extends`).
-	// Only then are the *superproto* / *superctor* bindings available, so a base
-	// class element (like an object method) resolves super via its [[HomeObject]].
-	classIsDerived bool
-	// usesSuper marks a concise object-literal method whose body reads a super
-	// property outside any class scope. Such a method's closure carries a
-	// [[HomeObject]] (set when the method is defined on its object) so OpGetSuper
-	// can start the lookup at the home object's prototype.
+	// usesSuper marks a method or class element whose code reads a super property.
+	// Its closure carries a [[HomeObject]], set when it is defined on its object,
+	// so OpGetSuper can start the lookup at the home object's prototype.
 	usesSuper bool
 
 	// capturesWith marks a function compiled lexically inside a `with` block: its
@@ -204,6 +196,9 @@ func (c *compiler) emitFieldOp(op Opcode, name string) {
 	if len(name) > 0 && name[0] == '#' && !c.privateNameDeclared(name) {
 		c.syntaxErrorf("Private field %s must be declared in an enclosing class", quotedName(name))
 		return
+	}
+	if name == "caller" && !c.fn.isStrict {
+		c.rt.wantCallerChain() // before the call it asks about has been made
 	}
 	idx := c.constant(c.rt.internString(c.privateKey(name)))
 	c.emit(op)

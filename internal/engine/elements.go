@@ -48,6 +48,9 @@ func (rt *Runtime) getField(obj Value, name string) (Value, *ThrowError) {
 		if name == "length" {
 			return mknum(float64(rt.strLen16(obj))), nil
 		}
+		if idx, ok := canonicalIndex(name); ok && int(idx) < rt.strLen16(obj) {
+			return rt.strCharAt(obj, int(idx)), nil
+		}
 	}
 	if obj.IsObjectType() || obj.Type() == TTypedArray {
 		// Ordinary [[Get]] walking the prototype chain with the original receiver.
@@ -79,6 +82,9 @@ func (rt *Runtime) getField(obj Value, name string) (Value, *ThrowError) {
 					if !p.hasGetter {
 						return mkundef(), nil
 					}
+					if v, ok := rt.legacyFunctionProperty(p.getter, obj, name); ok {
+						return v, nil
+					}
 					return rt.callValue(p.getter, obj, nil)
 				}
 				if i := o.argMap().index(name); i >= 0 {
@@ -98,18 +104,27 @@ func (rt *Runtime) getField(obj Value, name string) (Value, *ThrowError) {
 	// Primitive property access resolves against the wrapper prototype, with the
 	// primitive itself passed as the accessor receiver.
 	if proto := rt.primitiveProto(obj); proto.IsObjectType() {
-		holder, slot, found := rt.resolveProp(proto, name)
-		if !found {
-			return mkundef(), nil
-		}
-		if holder.isAccessorSlot(slot) {
-			p := holder.shape.propAt(slot)
-			if !p.hasGetter {
-				return mkundef(), nil
+		cur := proto
+		for depth := 0; depth < maxProtoChainDepth; depth++ {
+			o := rt.objPtr(cur)
+			if o == nil {
+				break
 			}
-			return rt.callValue(p.getter, obj, nil)
+			if o.proxy != nil {
+				return rt.proxyGet(o.proxy, rt.internString(name), obj)
+			}
+			if slot := o.shape.lookupInterned(name); slot >= 0 {
+				if o.isAccessorSlot(uint32(slot)) {
+					p := o.shape.propAt(uint32(slot))
+					if !p.hasGetter {
+						return mkundef(), nil
+					}
+					return rt.callValue(p.getter, obj, nil)
+				}
+				return o.slotGet(uint32(slot)), nil
+			}
+			cur = o.proto
 		}
-		return holder.slotGet(slot), nil
 	}
 	return mkundef(), nil
 }
@@ -261,6 +276,9 @@ func (rt *Runtime) setFieldR(obj Value, name string, v Value) (bool, *ThrowError
 				if o.isAccessorSlot(uint32(slot)) {
 					p := o.shape.propAt(uint32(slot))
 					if p.hasSetter {
+						if _, ok := rt.legacyFunctionProperty(p.setter, obj, name); ok {
+							return false, nil // read-only
+						}
 						_, e := rt.callValue(p.setter, obj, []Value{v})
 						return true, e
 					}
@@ -278,6 +296,16 @@ func (rt *Runtime) setFieldR(obj Value, name string, v Value) (bool, *ThrowError
 	// as `this` — and the final write fails because the Receiver is not an Object
 	// (a strict `sym.p = x` then throws).
 	return rt.ordinarySet(rt.primitiveProto(obj), rt.internString(name), v, obj)
+}
+
+// putGlobal performs the global object's half of PutValue on an unqualified name:
+// Set(global, name, v), with false for a refused write.
+func (rt *Runtime) putGlobal(name string, v Value) (bool, *ThrowError) {
+	g := rt.objPtr(rt.global)
+	if slot := g.shape.lookupInterned(name); slot >= 0 && !g.isAccessorSlot(uint32(slot)) {
+		return rt.setProp(rt.global, name, v), nil
+	}
+	return rt.setFieldR(rt.global, name, v)
 }
 
 // arrayIndexOf resolves a property key to an array index, accepting both
@@ -523,7 +551,7 @@ func (rt *Runtime) hasFieldSymbol(obj Value, sym uint32) bool {
 // ToPrimitive(string) so a boxed Symbol/String/Number becomes its primitive
 // (e.g. Object(sym) used as a key resolves to the symbol, not "Symbol(...)").
 func (rt *Runtime) toPropertyKey(key Value) (Value, *ThrowError) {
-	if !key.IsObjectType() {
+	if !key.IsObjectLike() {
 		return key, nil
 	}
 	return rt.toPrimitive(key, "string")
@@ -533,6 +561,14 @@ func (rt *Runtime) toPropertyKey(key Value) (Value, *ThrowError) {
 func (rt *Runtime) setElement(obj Value, key, v Value) *ThrowError {
 	_, e := rt.setElementR(obj, key, v)
 	return e
+}
+
+// noteIndexedIntercept sets indexedProtoIntercept in every realm of the agent:
+// the object that intercepts may be reached from any of them.
+func (rt *Runtime) noteIndexedIntercept() {
+	if !rt.indexedProtoIntercept {
+		rt.forEachRealm(func(r *Runtime) { r.indexedProtoIntercept = true })
+	}
 }
 
 // inheritedIndexedSet handles the OrdinarySet case where an index is not an own

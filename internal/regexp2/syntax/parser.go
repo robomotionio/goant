@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"unicode"
+
+	"github.com/robomotionio/goant/internal/unicase"
 )
 
 type RegexOptions int32
@@ -1177,7 +1179,7 @@ func (p *parser) scanBackslash(scanOnly bool) (*regexNode, error) {
 		cc := &CharSet{}
 		cc.addCategory(prop, (ch != 'p'), p.useOptionI(), p.patternRaw)
 		if p.useOptionI() {
-			cc.addLowercase()
+			cc.addCanonical(CanonFor(p.options))
 		}
 
 		return newRegexNodeSet(ntSet, p.options, cc), nil
@@ -1303,7 +1305,7 @@ func (p *parser) scanBasicBackslash(scanOnly bool) (*regexNode, error) {
 	}
 
 	if p.useOptionI() {
-		ch = unicode.ToLower(ch)
+		ch = CanonFor(p.options)(ch)
 	}
 
 	return newRegexNodeCh(ntOne, p.options, ch), nil
@@ -1625,7 +1627,7 @@ func (p *parser) scanCharSet(caseInsensitive, scanOnly bool) (*CharSet, error) {
 	}
 
 	if !scanOnly && caseInsensitive {
-		cc.addLowercase()
+		cc.addCanonical(CanonFor(p.options))
 	}
 
 	return cc, nil
@@ -2009,6 +2011,15 @@ func (p *parser) addConcatenate() {
 	p.unit = nil
 }
 
+// CanonFor is the Canonicalize a pattern compiled with these options matches
+// under: ECMAScript has one for Unicode mode and another for the rest.
+func CanonFor(o RegexOptions) unicase.Canon {
+	if o&Unicode != 0 {
+		return unicase.Unicode
+	}
+	return unicase.Legacy
+}
+
 // Finish the current quantifiable (when a quantifier is found)
 func (p *parser) addConcatenate3(lazy bool, min, max int) {
 	p.concatenation.addChild(p.unit.makeQuantifier(lazy, min, max))
@@ -2018,7 +2029,7 @@ func (p *parser) addConcatenate3(lazy bool, min, max int) {
 // Sets the current unit to a single char node
 func (p *parser) addUnitOne(ch rune) {
 	if p.useOptionI() {
-		ch = unicode.ToLower(ch)
+		ch = CanonFor(p.options)(ch)
 	}
 
 	p.unit = newRegexNodeCh(ntOne, p.options, ch)
@@ -2027,7 +2038,7 @@ func (p *parser) addUnitOne(ch rune) {
 // Sets the current unit to a single inverse-char node
 func (p *parser) addUnitNotone(ch rune) {
 	if p.useOptionI() {
-		ch = unicode.ToLower(ch)
+		ch = CanonFor(p.options)(ch)
 	}
 
 	p.unit = newRegexNodeCh(ntNotone, p.options, ch)
@@ -2096,12 +2107,8 @@ func (p *parser) addToConcatenate(pos, cch int, isReplacement bool) {
 		copy(str, p.pattern[pos:pos+cch])
 
 		if p.useOptionI() && !isReplacement {
-			// We do the ToLower character by character for consistency.  With surrogate chars, doing
-			// a ToLower on the entire string could actually change the surrogate pair.  This is more correct
-			// linguistically, but since Regex doesn't support surrogates, it's more important to be
-			// consistent.
 			for i := 0; i < len(str); i++ {
-				str[i] = unicode.ToLower(str[i])
+				str[i] = CanonFor(p.options)(str[i])
 			}
 		}
 
@@ -2110,7 +2117,7 @@ func (p *parser) addToConcatenate(pos, cch int, isReplacement bool) {
 		ch := p.charAt(pos)
 
 		if p.useOptionI() && !isReplacement {
-			ch = unicode.ToLower(ch)
+			ch = CanonFor(p.options)(ch)
 		}
 
 		node = newRegexNodeCh(ntOne, p.options, ch)

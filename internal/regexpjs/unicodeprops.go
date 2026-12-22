@@ -173,41 +173,6 @@ func subtractRunes(rt *unicode.RangeTable, drop []rune) *unicode.RangeTable {
 	return out
 }
 
-// expandCaseFold rewrites literal letters whose Unicode simple-fold orbit has
-// more than two members (e.g. S/s/ſ, K/k/K, Å/å/Å) into a character class of the
-// whole orbit, so that `iu` matching honours these special folds that regexp2's
-// IgnoreCase misses. Two-member orbits (ordinary upper/lower pairs) are left to
-// the engine's own case-insensitivity.
-// extraFoldPairs are the CaseFolding.txt "S" (simple) mappings that Go's
-// unicode.SimpleFold orbit does not carry, because they are not case-conversion
-// pairs. ES Canonicalize uses the simple OR common folding, so these characters
-// do match each other under `iu`.
-var extraFoldPairs = map[rune]rune{
-	0x1FD3: 0x0390, 0x0390: 0x1FD3, // ΐ
-	0x1FE3: 0x03B0, 0x03B0: 0x1FE3, // ΰ
-	0xFB05: 0xFB06, 0xFB06: 0xFB05, // ﬅ ﬆ
-}
-
-// foldOrbit is the set of characters that Canonicalize maps together with c.
-func foldOrbit(c rune) []rune {
-	orbit := []rune{c}
-	seen := map[rune]bool{c: true}
-	for i := 0; i < len(orbit); i++ {
-		x := orbit[i]
-		for f := unicode.SimpleFold(x); f != x; f = unicode.SimpleFold(f) {
-			if !seen[f] {
-				seen[f] = true
-				orbit = append(orbit, f)
-			}
-		}
-		if e, ok := extraFoldPairs[x]; ok && !seen[e] {
-			seen[e] = true
-			orbit = append(orbit, e)
-		}
-	}
-	return orbit
-}
-
 // hexEscapeRune decodes a `\uXXXX`, `\u{...}` or `\xXX` escape starting at the
 // backslash rs[i], returning the code point and how many runes it spans.
 func hexEscapeRune(rs []rune, i int) (rune, int) {
@@ -265,69 +230,6 @@ func hexEscapeRune(rs []rune, i int) (rune, int) {
 		return rune(v), 6
 	}
 	return 0, 0
-}
-
-func expandCaseFold(pattern string) string {
-	rs := []rune(pattern)
-	var out strings.Builder
-	inClass := false
-	for i := 0; i < len(rs); i++ {
-		c := rs[i]
-		if c == '\\' && i+1 < len(rs) {
-			// A hex escape names a character just as a literal does, but expanding
-			// every one of them would also rewrite the range ENDPOINTS of an
-			// expanded \p{…} class. Only the folds regexp2's own IgnoreCase cannot
-			// see are worth the rewrite, and only outside a range.
-			if r, n := hexEscapeRune(rs, i); n > 0 && extraFoldPairs[r] != 0 &&
-				!(i > 0 && rs[i-1] == '-') && !(i+n < len(rs) && rs[i+n] == '-' && i+n+1 < len(rs) && rs[i+n+1] != ']') {
-				writeFoldOrbit(&out, foldOrbit(r), inClass)
-				i += n - 1
-				continue
-			}
-			// \w / \W are handled by translateWordClass, which tracks ignoreCase down
-			// the inline-modifier nesting — a `(?-i:…)` region must get the plain
-			// ASCII word set back, which a whole-pattern rewrite here cannot express.
-			out.WriteRune(c)
-			out.WriteRune(rs[i+1])
-			i++
-			continue
-		}
-		switch c {
-		case '[':
-			inClass = true
-			out.WriteRune(c)
-			continue
-		case ']':
-			inClass = false
-			out.WriteRune(c)
-			continue
-		}
-		if !unicode.IsLetter(c) {
-			out.WriteRune(c)
-			continue
-		}
-		orbit := foldOrbit(c)
-		if len(orbit) <= 2 && extraFoldPairs[c] == 0 {
-			out.WriteRune(c)
-			continue
-		}
-		writeFoldOrbit(&out, orbit, inClass)
-	}
-	return out.String()
-}
-
-// writeFoldOrbit emits the orbit as a character class (or, inside one, as bare
-// members).
-func writeFoldOrbit(out *strings.Builder, orbit []rune, inClass bool) {
-	if !inClass {
-		out.WriteByte('[')
-	}
-	for _, o := range orbit {
-		out.WriteString(esc(uint32(o)))
-	}
-	if !inClass {
-		out.WriteByte(']')
-	}
 }
 
 // isVModeReservedDoublePunct reports whether c is a punctuator whose doubled form

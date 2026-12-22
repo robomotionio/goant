@@ -85,6 +85,10 @@ const (
 	// engine backtracks for a longer one, where .NET ends the loop instead.
 	Branchmarkjs = 43 // back     jump            branch first for loop, ES nullable rule
 
+	// Resetcap makes a group unmatched, as every group in a quantified atom is
+	// when an ECMAScript iteration begins. .NET keeps the earlier capture.
+	Resetcap = 44 // back     group           undefine group
+
 	// Modifiers for alternate modes
 
 	Mask  = 63  // Mask to get unmodified ordinary operator
@@ -113,7 +117,7 @@ func opcodeBacktracks(op InstOp) bool {
 	switch op {
 	case Oneloop, Notoneloop, Setloop, Onelazy, Notonelazy, Setlazy, Lazybranch, Branchmark, Branchmarkjs,
 		Lazybranchmark, Nullcount, Setcount, Branchcount, Lazybranchcount, Setmark, Capturemark, Getmark,
-		Setjump, Backjump, Forejump, Goto:
+		Setjump, Backjump, Forejump, Goto, Resetcap:
 		return true
 
 	default:
@@ -130,7 +134,7 @@ func opcodeSize(op InstOp) int {
 		return 1
 
 	case One, Notone, Multi, Ref, Testref, Goto, Nullcount, Setcount, Lazybranch, Branchmark, Branchmarkjs,
-		Lazybranchmark, Prune, Set:
+		Lazybranchmark, Prune, Set, Resetcap:
 		return 2
 
 	case Capturemark, Branchcount, Lazybranchcount, Onerep, Notonerep, Oneloop, Notoneloop, Onelazy, Notonelazy,
@@ -156,7 +160,7 @@ var codeStr = []string{
 	"Setjump", "Backjump", "Forejump", "Testref", "Goto",
 	"Prune", "Stop",
 	"ECMABoundary", "NonECMABoundary",
-	"Branchmarkjs",
+	"Branchmarkjs", "Resetcap",
 }
 
 func operatorDescription(op InstOp) string {
@@ -205,7 +209,7 @@ func (c *Code) OpcodeDescription(offset int) string {
 	case Multi:
 		fmt.Fprintf(buf, "String = %s", string(c.Strings[c.Codes[offset+1]]))
 
-	case Ref, Testref:
+	case Ref, Testref, Resetcap:
 		fmt.Fprintf(buf, "Index = %d", c.Codes[offset+1])
 
 	case Capturemark:

@@ -30,6 +30,10 @@ type Match struct {
 	// whether we've done any balancing with this match.  If we
 	// have done balancing, we'll need to do extra work in Tidy().
 	balancing bool
+
+	// resets is whether unmatch was called, so that a group whose last word was
+	// "unmatched" is reported as having no captures.
+	resets bool
 }
 
 // Group is an explicit or implit (group 0) matched group within the pattern
@@ -88,6 +92,7 @@ func (m *Match) reset(text []rune, textstart int) {
 		m.matchcount[i] = 0
 	}
 	m.balancing = false
+	m.resets = false
 }
 
 func (m *Match) tidy(textpos int) {
@@ -100,7 +105,21 @@ func (m *Match) tidy(textpos int) {
 	//copy our root capture to the list
 	m.Group.Captures = []Capture{m.Group.Capture}
 
-	if m.balancing {
+	if m.resets {
+		for c := range m.matchcount {
+			if m.matchcount[c] == 0 {
+				continue
+			}
+			if !m.isMatched(c) {
+				m.matchcount[c] = 0
+				continue
+			}
+			// Only the last capture means anything in ECMAScript.
+			last := m.matches[c][m.matchcount[c]*2-2 : m.matchcount[c]*2]
+			copy(m.matches[c], last)
+			m.matchcount[c] = 1
+		}
+	} else if m.balancing {
 		// The idea here is that we want to compact all of our unbalanced captures.  To do that we
 		// use j basically as a count of how many unbalanced captures we have at any given time
 		// (really j is an index, but j/2 is the count).  First we skip past all of the real captures
@@ -215,6 +234,14 @@ func (m *Match) balanceMatch(c int) {
 	} else {
 		m.addMatch(c, -3-target, -4-target /* == -3 - (target + 1) */)
 	}
+}
+
+// unmatch records that a group has no value from here on, in the form isMatched
+// knows: the reference balanceMatch leaves when it cancels the only capture. It
+// is a capture like any other to removeMatch, so backtracking undoes it.
+func (m *Match) unmatch(c int) {
+	m.addMatch(c, -1, -2)
+	m.resets = true
 }
 
 // Nonpublic builder: removes a group match by capnum

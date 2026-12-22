@@ -2,7 +2,6 @@ package engine
 
 import (
 	"strconv"
-	"strings"
 )
 
 // Function objects & the call machinery (ant src/ant.c function sections +
@@ -28,6 +27,7 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 	obj.typeTag = TFunc
 	obj.flags.extensible = true
 	obj.flags.isCallable = true
+	obj.realm = rt.realmIdx
 
 	ch, cl := rt.closures.alloc()
 	cl.fn = fn
@@ -39,18 +39,6 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 	obj.defineOwn("name", rt.internString(fn.name), attrConfigurable)
 
 	fnVal := mkval(TFunc, uint64(oh))
-	// Annex B legacy: an ORDINARY non-strict function declaration or expression
-	// carries its own `caller` and `arguments`, which shadow the %ThrowTypeError%
-	// accessors on Function.prototype. Every other function kind — strict,
-	// generator, async, arrow, method/accessor, class constructor — has none and
-	// keeps throwing through the prototype. goant tracks no caller chain, so the
-	// value is undefined — which the tests read as "this host does not implement
-	// the extension" and skip, whereas null reads as a real (non-callable) caller.
-	if !fn.isStrict && !fn.isArrow && !fn.isAsync && !fn.isGenerator &&
-		!fn.isMethod && !fn.isClassCtor {
-		obj.defineOwn("caller", mkundef(), attrConfigurable)
-		obj.defineOwn("arguments", mkundef(), attrConfigurable)
-	}
 	// Ordinary and generator functions carry a .prototype; arrow, async, and
 	// concise methods / accessors do not (and methods/accessors have no
 	// [[Construct]]).
@@ -86,6 +74,85 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 	return fnVal
 }
 
+// legacyFunctionProperty answers `f.caller` and `f.arguments` for an ordinary
+// non-strict function, the way browsers do: the function that called the
+// innermost running activation of f, and the arguments of that activation, or
+// null.
+//
+// The specification only says what may not be revealed. Every function inherits
+// a caller and an arguments accessor that throw; these are asked for exactly
+// when one of those is about to run, so a function has no properties of its own
+// for them and reading anything else costs nothing. ok is false when the
+// accessor should run after all — for strict functions, classes, methods,
+// arrows, generators, async functions, built-ins and bound functions.
+func (rt *Runtime) legacyFunctionProperty(accessor, fnVal Value, name string) (v Value, ok bool) {
+	if name != "caller" && name != "arguments" {
+		return 0, false
+	}
+	ao, fo := rt.objPtr(accessor), rt.objPtr(fnVal)
+	if ao == nil || fo == nil || fo.clPtr == nil || accessor != rt.agent.realms[ao.realm].poison ||
+		!hasLegacyProperties(fo.clPtr.fn) {
+		return 0, false
+	}
+	rt.wantCallerChain()
+	d := min(rt.frameDepth, len(rt.frames)-1)
+	for ; d >= 1; d-- {
+		if f := &rt.frames[d]; f.fn != nil && f.fnVal == fnVal {
+			break
+		}
+	}
+	if d < 1 {
+		return mknull(), true // not running
+	}
+	if name == "arguments" {
+		args := rt.frames[d].args
+		a := rt.newObject(rt.objectProto)
+		ao := rt.objPtr(a)
+		for i, v := range args {
+			ao.defineOwn(numberToString(float64(i)), v, attrDefault)
+		}
+		ao.defineOwn("length", mknum(float64(len(args))), attrWritable|attrConfigurable)
+		ao.defineOwn("callee", fnVal, attrWritable|attrConfigurable)
+		if rt.symIterator != 0 {
+			if vals, ok := rt.objPtr(rt.arrayProto).getOwn("values"); ok {
+				ao.defineOwnSymbol(rt.symIterator.handle(), vals, attrWritable|attrConfigurable)
+			}
+		}
+		return a, true
+	}
+	for d--; d >= 1; d-- {
+		f := &rt.frames[d]
+		if f.fn == nil {
+			break // a built-in made the call
+		}
+		if f.fnVal.IsUndefined() {
+			continue // eval code, which is not a function: look at who ran it
+		}
+		if !hasLegacyProperties(f.fn) {
+			break // strict code may not be found out this way
+		}
+		return f.fnVal, true
+	}
+	return mknull(), true
+}
+
+// hasLegacyProperties reports whether functions made from fn answer to
+// legacyFunctionProperty.
+func hasLegacyProperties(fn *svFunc) bool {
+	return !fn.isStrict && !fn.isArrow && !fn.isAsync && !fn.isGenerator && !fn.isMethod && !fn.isClassCtor
+}
+
+// wantCallerChain has every call from here on publish its frame. A compiled call
+// site calls a compiled function without telling the runtime (see jitcall.go),
+// which leaves holes in the chain f.caller is read off; once a script has shown
+// an interest, no more sites are filled and the ones that are get retired.
+func (rt *Runtime) wantCallerChain() {
+	if !rt.callerChain {
+		rt.callerChain = true
+		icEpochBump()
+	}
+}
+
 // closureOf resolves a function Value to its backing closure.
 func (rt *Runtime) closureOf(v Value) *closure {
 	o := rt.objPtr(v)
@@ -110,7 +177,7 @@ func (rt *Runtime) nameMethodFromKey(fn, k Value, prefix string) {
 			name = "[" + rt.strGo(desc) + "]"
 		}
 	} else {
-		name = rt.strGo(k)
+		name = rt.strGo(rt.toPropertyKeyValue(k)) // an index key arrives as a number
 	}
 	o.defineOwn("name", rt.newString(prefix+name), attrConfigurable)
 }
@@ -202,6 +269,7 @@ func (rt *Runtime) newNativeFunc(name string, length int, fn nativeFunc) Value {
 	obj.typeTag = TFunc
 	obj.flags.extensible = true
 	obj.flags.isCallable = true
+	obj.realm = rt.realmIdx
 	obj.native = fn
 	obj.defineOwn("length", mknum(float64(length)), attrConfigurable)
 	obj.defineOwn("name", rt.internString(name), attrConfigurable)
@@ -220,14 +288,21 @@ func (rt *Runtime) construct(fnVal Value, args []Value) (Value, *ThrowError) {
 // is returned as-is; undefined resolves to GetThisBinding (a ReferenceError if
 // super() has not run); any other value is a TypeError.
 func (rt *Runtime) derivedCtorReturn(r, thisBinding Value) (Value, *ThrowError) {
+	// [[Construct]] makes these checks after it has removed the callee's context,
+	// so the errors are the caller's: a different realm's when this frame is the
+	// one a cross-realm call entered by.
+	er := rt
+	if rt.crossCaller != nil && rt.frameDepth == rt.crossDepth {
+		er = rt.crossCaller
+	}
 	if r.IsObjectType() || r.Type() == TTypedArray {
 		return r, nil
 	}
 	if !r.IsUndefined() {
-		return mkundef(), rt.typeError("Derived constructors may only return object or undefined")
+		return mkundef(), er.typeError("Derived constructors may only return object or undefined")
 	}
 	if thisBinding.IsEmpty() {
-		return mkundef(), rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+		return mkundef(), er.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
 	}
 	return thisBinding, nil
 }
@@ -279,11 +354,12 @@ func (rt *Runtime) newTargetProto(fallback Value) Value {
 	}
 	// constructWithTarget already performed the single observable [[Get]] of
 	// new.target.prototype and cached it; an object result is the instance's
-	// prototype, anything else falls back to the intrinsic default.
+	// prototype, anything else falls back to the intrinsic default of
+	// new.target's realm.
 	if rt.pendingNewTargetProto.IsObjectType() {
 		return rt.pendingNewTargetProto
 	}
-	return fallback
+	return rt.intrinsicInRealmOf(rt.pendingNewTarget, fallback)
 }
 
 // newTargetProtoE is GetPrototypeFromConstructor at the constructor's own
@@ -294,6 +370,21 @@ func (rt *Runtime) newTargetProto(fallback Value) Value {
 func (rt *Runtime) newTargetProtoE(fallback Value) (Value, *ThrowError) {
 	if rt.pendingNewTarget.IsUndefined() {
 		return fallback, nil
+	}
+	if rt.pendingNewTargetProto == tEmpty {
+		// Not read yet: see constructWithTarget.
+		nt := rt.pendingNewTarget
+		p, e := rt.getField(nt, "prototype")
+		if e != nil {
+			return mkundef(), e
+		}
+		if p.IsObjectType() {
+			return p, nil
+		}
+		if e := rt.checkFunctionRealm(nt); e != nil {
+			return mkundef(), e
+		}
+		return rt.intrinsicInRealmOf(nt, fallback), nil
 	}
 	if rt.pendingNewTargetProtoErr != nil {
 		return mkundef(), rt.pendingNewTargetProtoErr
@@ -308,57 +399,112 @@ func (rt *Runtime) newTargetProtoE(fallback Value) (Value, *ThrowError) {
 	return rt.intrinsicInRealmOf(rt.pendingNewTarget, fallback), nil
 }
 
-// intrinsicInRealmOf answers the fallback prototype as new.target's realm knows
-// it. A function's realm is the one whose %Function.prototype% it inherits
-// from, so there is nothing to store per function.
+// intrinsicInRealmOf answers an intrinsic prototype as new.target's realm knows
+// it: GetPrototypeFromConstructor's fallback is realm.[[Intrinsics]].[[<name>]],
+// not the running constructor's own.
 func (rt *Runtime) intrinsicInRealmOf(newTarget, fallback Value) Value {
-	name := ""
-	if fo := rt.objPtr(fallback); fo != nil {
-		if v := fo.getSlot(slotIntrinsicName); v.IsString() {
-			name = rt.strGo(v)
-		}
-	}
-	if name == "" {
+	r := rt.functionRealm(newTarget)
+	fo := rt.objPtr(fallback)
+	if fo == nil {
 		return fallback
 	}
-	global := rt.realmGlobalOf(newTarget)
-	if global.IsUndefined() || global == rt.global {
+	idx := fo.getSlot(slotIntrinsicIndex)
+	if idx.Type() != TNum || int(idx.Number()) >= len(r.intrinsicProtos) {
 		return fallback
 	}
-	// Walk the dotted path in the other realm's global; anything missing means
-	// that realm does not have the intrinsic, and ours stands.
-	cur := global
-	for _, part := range strings.Split(name+".prototype", ".") {
-		o := rt.objPtr(cur)
-		if o == nil {
-			return fallback
-		}
-		v, ok := o.getOwn(part)
-		if !ok {
-			return fallback
-		}
-		cur = v
-	}
-	if !cur.IsObjectType() {
-		return fallback
-	}
-	return cur
+	return r.intrinsicProtos[int(idx.Number())]
 }
 
-// realmGlobalOf is the global of the realm a function belongs to, found by
-// walking to the %Function.prototype% it inherits from.
-func (rt *Runtime) realmGlobalOf(fn Value) Value {
-	for i := 0; i < 32; i++ {
-		o := rt.objPtr(fn)
+// functionRealm is GetFunctionRealm for a value whose Proxies are known not to
+// be revoked: the realm of the function under any bound functions and Proxies.
+// checkFunctionRealm is the half that throws.
+func (rt *Runtime) functionRealm(v Value) *Runtime {
+	for i := 0; i < maxProtoChainDepth; i++ {
+		o := rt.objPtr(v)
 		if o == nil {
-			return mkundef()
+			return rt
 		}
-		if v := o.getSlot(slotRealmGlobal); v.IsObjectType() {
-			return v
+		if o.proxy != nil {
+			v = o.proxy.target
+			continue
 		}
-		fn = o.proto
+		if !o.flags.isCallable {
+			return rt
+		}
+		if bt := o.getSlot(slotTargetFunc); bt.IsObjectLike() {
+			v = bt
+			continue
+		}
+		return rt.agent.realms[o.realm]
 	}
-	return mkundef()
+	return rt
+}
+
+// callCrossRealm calls a function that belongs to another realm of this agent.
+//
+// PrepareForOrdinaryCall makes the callee's realm the running one, and here the
+// running realm IS the *Runtime a frame executes on, so the call is handed to
+// the callee's. This is the only place a call changes realm; everything that
+// calls a function without going through callValue has to rule the case out
+// first (jitResolveCallee, and the interpreter's tail call).
+func (rt *Runtime) callCrossRealm(realm uint32, fnVal, thisVal Value, args []Value) (v Value, e *ThrowError) {
+	// Each realm counts its own frames, so the bound on the Go stack is the sum.
+	depth := 0
+	rt.forEachRealm(func(r *Runtime) { depth += r.frameDepth })
+	if depth > maxFrameDepth {
+		return mkundef(), rt.rangeError("Maximum call stack size exceeded")
+	}
+	r := rt.agent.realms[realm]
+	rt.inRealm(r, func() { v, e = r.callValue(fnVal, thisVal, args) })
+	return v, e
+}
+
+// callFromConstructor makes an ordinary call on behalf of a built-in constructor
+// that is still running.
+//
+// new.target is handed over in a field rather than as an argument, and the
+// built-in reads it whenever its algorithm gets to it, so it is still set while
+// an earlier step calls out to JavaScript — a valueOf, an iterator, a getter.
+// That callee was not invoked with new and must not think so; and an
+// interpreted one would consume the field, leaving the constructor to conclude
+// that it was not either.
+func (rt *Runtime) callFromConstructor(fnVal, thisVal Value, args []Value) (Value, *ThrowError) {
+	nt, ntProto, ntErr := rt.pendingNewTarget, rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr
+	rt.pendingNewTarget = mkundef()
+	v, e := rt.callValue(fnVal, thisVal, args)
+	rt.pendingNewTarget, rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr = nt, ntProto, ntErr
+	return v, e
+}
+
+// inRealm runs f with r as the running realm, on behalf of code running in rt.
+//
+// Most of what a Runtime holds is either the realm's own or is found by the
+// collector in whichever realm it was left: each realm keeps its own frame
+// chain, and markRoots walks them all. What has to cross is what the callee
+// reads about its caller. new.target is handed over in these fields rather than
+// as an argument, and a built-in on rt's stack holds values nobody has
+// published, so it must hold off a collection started by r just as it does one
+// started by rt.
+func (rt *Runtime) inRealm(r *Runtime, f func()) {
+	if r == rt {
+		f()
+		return
+	}
+	nt, ntProto, ntErr := r.pendingNewTarget, r.pendingNewTargetProto, r.pendingNewTargetProtoErr
+	native, strict := r.nativeDepth, r.frameStrict
+	caller, callerDepth := r.crossCaller, r.crossDepth
+	defer func() {
+		r.crossCaller, r.crossDepth = caller, callerDepth
+		r.pendingNewTarget, r.pendingNewTargetProto, r.pendingNewTargetProtoErr = nt, ntProto, ntErr
+		r.nativeDepth, r.frameStrict = native, strict
+	}()
+	r.pendingNewTarget = rt.pendingNewTarget
+	r.pendingNewTargetProto, r.pendingNewTargetProtoErr = rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr
+	r.constructCall, rt.constructCall = rt.constructCall, false
+	r.nativeDepth += rt.nativeDepth
+	r.crossCaller, r.crossDepth = rt, r.frameDepth+1
+	r.frameStrict = rt.frameStrict
+	f()
 }
 
 // constructing reports whether the current native builtin was invoked via
@@ -428,24 +574,46 @@ func (rt *Runtime) constructWithTarget(fnVal Value, args []Value, newTarget Valu
 	// calls newTargetProtoE at its own OrdinaryCreateFromConstructor step, so a
 	// throwing getter is observed exactly once and in spec order (after any
 	// earlier argument validation).
-	p, perr := rt.getField(newTarget, "prototype")
-	proto := mknull()
-	if perr == nil && p.IsObjectType() {
-		proto = p
+	//
+	// Except by the constructors that have something to do first which running a
+	// getter could interfere with, or which may fail without having run it: they
+	// are flagged, and newTargetProtoE does the reading for them.
+	// A derived constructor creates no object, and so reads nothing: that is its
+	// parent's step.
+	proto, perr := tEmpty, (*ThrowError)(nil)
+	if cl := o.clPtr; !o.flags.lateNewTargetProto && (cl == nil || !cl.fn.isDerivedCtor) {
+		var p Value
+		p, perr = rt.getField(newTarget, "prototype")
+		proto = mknull()
+		if perr == nil && p.IsObjectType() {
+			proto = p
+		}
+		if perr != nil && o.native == nil {
+			return mkundef(), perr
+		}
 	}
 	// OrdinaryCreateFromConstructor: an ordinary [[Construct]] whose
 	// newTarget.prototype is not an object (`F.prototype = 1`) gives the instance
 	// %Object.prototype%, not a null prototype. (pendingNewTargetProto keeps the raw
 	// result so a native constructor still falls back to its own intrinsic default.)
 	thisProto := proto
-	if !thisProto.IsObjectType() {
+	if proto == tEmpty {
+		thisProto = rt.objectProto // a placeholder: these make their own object
+	} else if !thisProto.IsObjectType() {
 		// GetPrototypeFromConstructor falls back to the constructor's realm's
-		// intrinsic — and GetFunctionRealm throws for a revoked Proxy, which is the
-		// only way that step is observable in a single-realm engine.
+		// intrinsic — and GetFunctionRealm throws for a revoked Proxy.
 		if rerr := rt.checkFunctionRealm(newTarget); rerr != nil {
 			return mkundef(), rerr
 		}
-		thisProto = rt.intrinsicInRealmOf(newTarget, rt.objectProto)
+		// A built-in constructor's default is its own prototype, which is what its
+		// "prototype" property holds: those are all non-writable.
+		fallback := rt.objectProto
+		if o.native != nil {
+			if p, ok := o.getOwn("prototype"); ok && p.IsObjectType() {
+				fallback = p
+			}
+		}
+		thisProto = rt.intrinsicInRealmOf(newTarget, fallback)
 	}
 	thisObj := rt.newObject(thisProto)
 	rt.pendingNewTarget = newTarget
@@ -465,6 +633,7 @@ func (rt *Runtime) constructWithTarget(fnVal Value, args []Value, newTarget Valu
 	// what the general path is about to read, pendingNewTarget included.
 	ret, e, ok := rt.jitCallCompiled(fnVal, thisObj, args)
 	if !ok {
+		rt.constructCall = true
 		ret, e = rt.callValue(fnVal, thisObj, args)
 	}
 	rt.pendingNewTarget = mkundef()
@@ -573,6 +742,15 @@ func (rt *Runtime) callValue(fnVal, thisVal Value, args []Value) (Value, *ThrowE
 	}
 	if o.proxy != nil {
 		return rt.proxyApply(o.proxy, thisVal, args)
+	}
+	if o.realm != rt.realmIdx {
+		return rt.callCrossRealm(o.realm, fnVal, thisVal, args)
+	}
+	if !rt.pendingNewTarget.IsUndefined() {
+		if !rt.constructCall {
+			return rt.callFromConstructor(fnVal, thisVal, args)
+		}
+		rt.constructCall = false
 	}
 	if o.native != nil {
 		rt.frameDepth++

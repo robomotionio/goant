@@ -38,6 +38,10 @@ type writer struct {
 	count       int
 	trackcount  int
 	caps        map[int]int
+	// captureResets is collectResets' scratch.
+	captureResets []int
+	// refs is hasRefs' answer: 0 not asked, 1 no, 2 yes.
+	refs int
 }
 
 const (
@@ -132,7 +136,7 @@ func (w *writer) codeFromTree(tree *RegexTree) (*Code, error) {
 			// limit prefix changes to 10k
 			prefix.PrefixStr = prefix.PrefixStr[:MaxPrefixSize]
 		}
-		bmPrefix = newBmPrefix(prefix.PrefixStr, prefix.CaseInsensitive, rtl)
+		bmPrefix = newBmPrefix(prefix.PrefixStr, prefix.CaseInsensitive, rtl, CanonFor(tree.options))
 	} else {
 		bmPrefix = nil
 	}
@@ -258,6 +262,13 @@ func (w *writer) emitFragment(nodetype nodeType, node *regexNode, curIndex int) 
 			w.emit1(Goto, 0)
 		}
 		w.pushInt(w.curPos())
+		// Every iteration starts here, and starts by forgetting what the last one
+		// captured (RepeatMatcher step 4).
+		w.captureResets = w.captureResets[:0]
+		w.collectResets(node.children[0], true)
+		for _, c := range w.captureResets {
+			w.emit1(Resetcap, w.mapCapnum(c))
+		}
 
 	case ntLoop | afterChild, ntLazyloop | afterChild:
 
@@ -368,6 +379,53 @@ func (w *writer) emitFragment(nodetype nodeType, node *regexNode, curIndex int) 
 	}
 
 	return nil
+}
+
+// collectResets lists the capture groups in a loop body that have to be reset as
+// each iteration begins.
+//
+// Not all do. A group that every iteration passes through is overwritten by the
+// time the iteration completes, so its old value is only ever visible to a
+// backreference inside the body; without one of those the reset would undo
+// nothing anybody sees, and `(a)*` is much too common to charge for it. always
+// says that this node is on every path through the body.
+func (w *writer) collectResets(node *regexNode, always bool) {
+	switch node.t {
+	case ntCapture:
+		if node.m >= 0 && (!always || w.hasRefs(node)) {
+			w.captureResets = append(w.captureResets, node.m)
+		}
+	case ntConcatenate, ntGroup, ntGreedy, ntRequire:
+	case ntLoop, ntLazyloop:
+		always = always && node.m > 0
+	default:
+		always = false
+	}
+	for _, c := range node.children {
+		w.collectResets(c, always)
+	}
+}
+
+// hasRefs reports whether the pattern containing node has a backreference
+// anywhere. Asked once per pattern, about the root.
+func (w *writer) hasRefs(node *regexNode) bool {
+	if w.refs == 0 {
+		for node.next != nil {
+			node = node.next
+		}
+		w.refs = 1
+		var walk func(n *regexNode)
+		walk = func(n *regexNode) {
+			if n.t == ntRef || n.t == ntTestref {
+				w.refs = 2
+			}
+			for _, c := range n.children {
+				walk(c)
+			}
+		}
+		walk(node)
+	}
+	return w.refs == 2
 }
 
 // To avoid recursion, we use a simple integer stack.

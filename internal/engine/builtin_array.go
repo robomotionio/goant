@@ -466,6 +466,18 @@ func (rt *Runtime) setElementOrThrow(obj, key, v Value) *ThrowError {
 	return nil
 }
 
+// deleteElementOrThrow performs DeletePropertyOrThrow(O, key).
+func (rt *Runtime) deleteElementOrThrow(obj, key Value) *ThrowError {
+	ok, e := rt.deleteElement(obj, key)
+	if e != nil {
+		return e
+	}
+	if !ok {
+		return rt.typeError("Cannot delete property '" + numberToString(key.Number()) + "'")
+	}
+	return nil
+}
+
 // setLengthOrThrow performs Set(O, "length", n, true): a TypeError if the length
 // is not writable. The array mutators always Set length with throw=true.
 func (rt *Runtime) setLengthOrThrow(obj Value, n float64) *ThrowError {
@@ -500,6 +512,16 @@ func (rt *Runtime) arraySpeciesCreate(this Value, length int) (Value, *ThrowErro
 	ctor, e := rt.getField(this, "constructor")
 	if e != nil {
 		return mkundef(), e
+	}
+	// Another realm's %Array% is not a request for one of its arrays: the result
+	// belongs to the realm of the method that is running.
+	if rt.isConstructorValue(ctor) {
+		if e := rt.checkFunctionRealm(ctor); e != nil {
+			return mkundef(), e
+		}
+		if r := rt.functionRealm(ctor); r != rt && ctor == r.arrayCtor {
+			ctor = mkundef()
+		}
 	}
 	if ctor.IsObjectType() && rt.symSpecies != 0 {
 		// C is replaced by Get(C, @@species): undefined/null species -> default array.
@@ -573,7 +595,7 @@ func (rt *Runtime) initArrayBuiltin() {
 		if e != nil {
 			return mkundef(), e
 		}
-		if _, e := rt.deleteElement(obj, mknum(float64(n-1))); e != nil {
+		if e := rt.deleteElementOrThrow(obj, mknum(float64(n-1))); e != nil {
 			return mkundef(), e
 		}
 		if e := rt.setLengthOrThrow(obj, float64(n-1)); e != nil {
@@ -614,16 +636,16 @@ func (rt *Runtime) initArrayBuiltin() {
 				if e != nil {
 					return mkundef(), e
 				}
-				if e := rt.setElement(obj, to, v); e != nil {
+				if e := rt.setElementOrThrow(obj, to, v); e != nil {
 					return mkundef(), e
 				}
 			} else {
-				if _, e := rt.deleteElement(obj, to); e != nil {
+				if e := rt.deleteElementOrThrow(obj, to); e != nil {
 					return mkundef(), e
 				}
 			}
 		}
-		if _, e := rt.deleteElement(obj, mknum(float64(n-1))); e != nil {
+		if e := rt.deleteElementOrThrow(obj, mknum(float64(n-1))); e != nil {
 			return mkundef(), e
 		}
 		if e := rt.setLengthOrThrow(obj, float64(n-1)); e != nil {
@@ -666,7 +688,7 @@ func (rt *Runtime) initArrayBuiltin() {
 						return mkundef(), e
 					}
 				} else {
-					if _, e := rt.deleteElement(obj, mknum(float64(to))); e != nil {
+					if e := rt.deleteElementOrThrow(obj, mknum(float64(to))); e != nil {
 						return mkundef(), e
 					}
 				}
@@ -947,7 +969,7 @@ func (rt *Runtime) initArrayBuiltin() {
 				if e != nil {
 					return mkundef(), e
 				}
-				if e := rt.setElement(obj, toP, v); e != nil {
+				if e := rt.setElementOrThrow(obj, toP, v); e != nil {
 					return mkundef(), e
 				}
 			} else {
@@ -1292,24 +1314,24 @@ func (rt *Runtime) initArrayBuiltin() {
 			}
 			switch {
 			case lowerExists && upperExists:
-				if e := rt.setElement(obj, lowerP, upperVal); e != nil {
+				if e := rt.setElementOrThrow(obj, lowerP, upperVal); e != nil {
 					return mkundef(), e
 				}
-				if e := rt.setElement(obj, upperP, lowerVal); e != nil {
+				if e := rt.setElementOrThrow(obj, upperP, lowerVal); e != nil {
 					return mkundef(), e
 				}
 			case upperExists:
-				if e := rt.setElement(obj, lowerP, upperVal); e != nil {
+				if e := rt.setElementOrThrow(obj, lowerP, upperVal); e != nil {
 					return mkundef(), e
 				}
-				if _, e := rt.deleteElement(obj, upperP); e != nil {
+				if e := rt.deleteElementOrThrow(obj, upperP); e != nil {
 					return mkundef(), e
 				}
 			case lowerExists:
-				if _, e := rt.deleteElement(obj, lowerP); e != nil {
+				if e := rt.deleteElementOrThrow(obj, lowerP); e != nil {
 					return mkundef(), e
 				}
-				if e := rt.setElement(obj, upperP, lowerVal); e != nil {
+				if e := rt.setElementOrThrow(obj, upperP, lowerVal); e != nil {
 					return mkundef(), e
 				}
 			}
@@ -1562,17 +1584,19 @@ func (rt *Runtime) initArrayBuiltin() {
 				to := i + itemCount
 				if rt.hasElem(this, from) {
 					v, _ := rt.getElement(this, mknum(float64(from)))
-					if e := rt.setElement(this, mknum(float64(to)), v); e != nil {
+					if e := rt.setElementOrThrow(this, mknum(float64(to)), v); e != nil {
 						return mkundef(), e
 					}
 				} else {
-					if _, e := rt.deleteElement(this, mknum(float64(to))); e != nil {
+					if e := rt.deleteElementOrThrow(this, mknum(float64(to))); e != nil {
 						return mkundef(), e
 					}
 				}
 			}
 			for i := n; i > n-delCount+itemCount; i-- {
-				rt.deleteElement(this, mknum(float64(i-1)))
+				if e := rt.deleteElementOrThrow(this, mknum(float64(i-1))); e != nil {
+					return mkundef(), e
+				}
 			}
 		case itemCount > delCount:
 			for i := n - delCount; i > start; i-- {
@@ -1580,11 +1604,11 @@ func (rt *Runtime) initArrayBuiltin() {
 				to := i + itemCount - 1
 				if rt.hasElem(this, from) {
 					v, _ := rt.getElement(this, mknum(float64(from)))
-					if e := rt.setElement(this, mknum(float64(to)), v); e != nil {
+					if e := rt.setElementOrThrow(this, mknum(float64(to)), v); e != nil {
 						return mkundef(), e
 					}
 				} else {
-					if _, e := rt.deleteElement(this, mknum(float64(to))); e != nil {
+					if e := rt.deleteElementOrThrow(this, mknum(float64(to))); e != nil {
 						return mkundef(), e
 					}
 				}
@@ -1726,7 +1750,7 @@ func (rt *Runtime) initArrayBuiltin() {
 			}
 		}
 		for i := start; i < end; i++ {
-			if e := rt.setElement(obj, mknum(float64(i)), val); e != nil {
+			if e := rt.setElementOrThrow(obj, mknum(float64(i)), val); e != nil {
 				return mkundef(), e
 			}
 		}
@@ -1992,7 +2016,7 @@ func (rt *Runtime) initArrayBuiltin() {
 			return mkundef(), sortErr
 		}
 		for j := 0; j < itemCount; j++ {
-			if e := rt.setElement(obj, mknum(float64(j)), items[j]); e != nil {
+			if e := rt.setElementOrThrow(obj, mknum(float64(j)), items[j]); e != nil {
 				return mkundef(), e
 			}
 		}
@@ -2091,7 +2115,7 @@ func (rt *Runtime) initArrayBuiltin() {
 		// mapper runs per element so a throw closes the iterator.
 		var usingIterator Value = mkundef()
 		if !src.IsNullish() && rt.symIterator != 0 {
-			m, e := rt.getElement(src, rt.symIterator)
+			m, e := rt.getMethodSym(src, rt.symIterator)
 			if e != nil {
 				return mkundef(), e
 			}
@@ -2102,7 +2126,7 @@ func (rt *Runtime) initArrayBuiltin() {
 			// The constructor is called with NO arguments (the array-like path below
 			// passes the length; this one does not).
 			var res Value
-			if rt.isCallable(this) {
+			if rt.isConstructorValue(this) {
 				v, ce := rt.construct(this, nil)
 				if ce != nil {
 					return mkundef(), ce
@@ -2176,6 +2200,7 @@ func (rt *Runtime) initArrayBuiltin() {
 		proto.defineOwnSymbol(rt.symUnscopables.handle(), unsc, attrConfigurable)
 	}
 	rt.defSpeciesGetter(ctor)
+	rt.arrayCtor = ctor
 	rt.defGlobal("Array", ctor)
 }
 

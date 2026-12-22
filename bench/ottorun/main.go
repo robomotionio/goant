@@ -26,9 +26,9 @@ import (
 
 func main() {
 	var (
-		module = flag.Bool("module", false, "run the file as an ES module")
-		_      = flag.String("module-base", "", "directory import specifiers resolve against (ignored)")
-		_      = flag.String("prelude", "", "script to run before the module (ignored)")
+		module  = flag.Bool("module", false, "run the file as an ES module")
+		_       = flag.String("module-base", "", "directory import specifiers resolve against (ignored)")
+		prelude = flag.String("prelude", "", "comma-separated scripts to run before the file")
 	)
 	flag.Parse()
 
@@ -52,6 +52,20 @@ func main() {
 
 	vm := otto.New()
 	install(vm)
+
+	for _, pf := range strings.Split(*prelude, ",") {
+		if pf == "" {
+			continue
+		}
+		b, err := os.ReadFile(pf)
+		if err == nil {
+			_, err = vm.Run(string(b))
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+	}
 
 	if _, err := vm.Run(string(src)); err != nil {
 		// A thrown value must reach stderr with its constructor name intact:

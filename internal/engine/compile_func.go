@@ -38,10 +38,11 @@ func functionSelfNameShadowed(n *Node) bool {
 // declaration binds only lexically. Mirrors ast.go's shadow set so the compiler
 // and the global pre-creation (collectVarFuncNames) agree.
 func (c *compiler) annexBVarShadowed(name string) bool {
-	// A formal parameter (or the implicit `arguments`) already binds the name in
-	// the function scope, so the extension is skipped (B.3.3.1: "F is not an
-	// element of parameterNames").
-	if c.paramNames[name] {
+	// A formal parameter already binds the name in the function scope, so the
+	// extension is skipped (B.3.3.1: "F is not an element of parameterNames"). So
+	// does the implicit `arguments`, which FunctionDeclarationInstantiation counts
+	// among them when it creates the object.
+	if c.paramNames[name] || c.annexBSkip[name] {
 		return true
 	}
 	for i := len(c.locals) - 1; i >= 0; i-- {
@@ -64,19 +65,21 @@ func (c *compiler) hoistFunctions(list []*Node, blockScoped bool) {
 	// the function captures the block binding rather than the var — otherwise
 	// `{ function f(){ f = 1 } } f()` would overwrite the var and the outer name
 	// would stop being callable.
-	annexBLex := map[string]int{}
-	if blockScoped && !c.fn.isStrict {
+	//
+	// The same goes for those that get no var: siblings and the function itself
+	// refer to the block's binding, so it has to be there when they are compiled.
+	blockLex := map[string]int{}
+	if blockScoped {
 		for _, stmt := range list {
 			fn := stmt
-			for fn != nil && fn.Kind == NLabel {
+			for !c.fn.isStrict && fn != nil && fn.Kind == NLabel {
 				fn = fn.Body
 			}
-			if fn == nil || fn.Kind != NFunc || fn.Str == "" ||
-				fn.Flags&(fnArrow|fnAsync|fnGenerator) != 0 || c.annexBVarShadowed(fn.Str) {
+			if fn == nil || fn.Kind != NFunc || fn.Str == "" || fn.Flags&(fnArrow|fnParen) != 0 {
 				continue
 			}
-			if _, dup := annexBLex[fn.Str]; !dup {
-				annexBLex[fn.Str] = c.declareLexical(fn.Str, false)
+			if _, dup := blockLex[fn.Str]; !dup {
+				blockLex[fn.Str] = c.declareLexical(fn.Str, false)
 			}
 		}
 	}
@@ -87,7 +90,7 @@ func (c *compiler) hoistFunctions(list []*Node, blockScoped bool) {
 		for !c.fn.isStrict && fn != nil && fn.Kind == NLabel {
 			fn = fn.Body
 		}
-		if fn == nil || fn.Kind != NFunc || fn.Str == "" || fn.Flags&fnArrow != 0 {
+		if fn == nil || fn.Kind != NFunc || fn.Str == "" || fn.Flags&(fnArrow|fnParen) != 0 {
 			continue
 		}
 		c.compileFunc(fn)
@@ -97,23 +100,18 @@ func (c *compiler) hoistFunctions(list []*Node, blockScoped bool) {
 			// web-compat extension); or B.3.3 is skipped because an enclosing-block
 			// let/const/class shadows the name (the equivalent `var` would be an early
 			// error).
-			slot := c.declareLexical(fn.Str, false)
-			c.emitOpU16(OpPutLocal, uint16(slot))
+			c.emitOpU16(OpPutLocal, uint16(blockLex[fn.Str]))
 		} else if blockScoped {
 			// Annex B.3.3: the value is stored in the block binding the declaration
-			// denotes, and a copy goes to the function-scope var the extension
-			// creates — targeting it past any intervening catch parameter of the same
-			// name rather than the nearest binding bindDeclared would pick. Later
-			// writes inside the block hit only the block binding.
-			if lex, ok := annexBLex[fn.Str]; ok {
-				c.emit(OpDup)
-				c.emitOpU16(OpPutLocal, uint16(lex))
+			// denotes. The function-scope var the extension creates gets a copy of
+			// that when the declaration is evaluated, in its place in the block — see
+			// the NFunc statement — and not on entry.
+			lex := blockLex[fn.Str]
+			c.emitOpU16(OpPutLocal, uint16(lex))
+			if c.annexBCopy == nil {
+				c.annexBCopy = map[*Node]int{}
 			}
-			if slot := c.resolveFunctionVar(fn.Str); slot >= 0 {
-				c.emitOpU16(OpPutLocal, uint16(slot))
-			} else {
-				c.bindDeclared(fn.Str)
-			}
+			c.annexBCopy[fn] = lex
 		} else {
 			c.bindDeclared(fn.Str)
 		}
@@ -156,7 +154,7 @@ func (c *compiler) hoistAnnexBIf(stmt *Node) {
 // function (annexBVarShadowed), an if-branch declaration's var target is the
 // enclosing scope itself, so a sibling let/const at the current depth shadows it.
 func (c *compiler) annexBIfVarShadowed(name string) bool {
-	if c.paramNames[name] {
+	if c.paramNames[name] || c.annexBSkip[name] {
 		return true
 	}
 	for i := len(c.locals) - 1; i >= 0; i-- {
@@ -228,17 +226,7 @@ func (c *compiler) compileIfBranch(n *Node) {
 		// catch parameter may coexist with the var, so `try{}catch(f){if(1)function
 		// f(){}}` updates the outer function-scope (or global) `f`, leaving the catch
 		// parameter alone. resolveFunctionVar skips the catch param to find that var.
-		if slot := c.resolveFunctionVar(n.Str); slot >= 0 {
-			c.emitOpU16(OpPutLocal, uint16(slot))
-		} else if uv := c.resolveUpvalue(n.Str); uv >= 0 {
-			c.emitOpU16(OpPutUpval, uint16(uv))
-		} else if c.evalVarDynamic {
-			// In a direct eval the var-scope binding lives on the caller's variable
-			// object, not on the global.
-			c.emitWithVar(OpWithPutVar, n.Str)
-		} else {
-			c.emitGlobalPut(n.Str)
-		}
+		c.storeVarEnv(n.Str)
 		c.scopeDepth--
 		c.popBlockScope()
 		return
@@ -561,30 +549,18 @@ func (c *compiler) lexicalAtCurrentDepth(name string) int {
 // bindDeclared binds the value on top of the stack to a declared name (global
 // for the top-level script, otherwise a frame local), consuming it.
 func (c *compiler) bindDeclared(name string) {
-	// A direct eval's hoisted function declaration binds per the eval's variable
-	// environment: an existing caller binding is updated in place, a sloppy
-	// global-scope eval binds on the global object, and any other case is an
-	// eval-frame local (a strict eval keeps its declarations to itself; a
-	// function-scope eval keeps new names local — leaking into the caller's
-	// function scope is future work).
+	// A direct eval's hoisted function declaration binds in the eval's variable
+	// environment: the caller's or the global one for sloppy code, and one of its
+	// own — an eval-frame local — for strict.
 	if c.borrowed != nil {
-		if c.evalVarUpdatesBorrowed(name) {
-			if uv := c.resolveBorrowed(name); uv >= 0 {
-				c.emitOpU16(OpPutUpval, uint16(uv))
-				return
-			}
-		}
-		if c.evalVarGlobal {
+		switch {
+		case c.fn.isStrict:
+		case c.evalVarGlobal:
 			c.emitGlobalPut(name)
 			return
-		}
-		// The caller's variable object already holds the name (created by
-		// EvalDeclarationInstantiation); store the function value there. The test is
-		// for a function-scope slot, not any slot: an Annex B.3.3 block function has
-		// a block-scoped binding of the same name, and its var-scope copy must not
-		// land back in that one.
-		if c.evalVarDynamic && c.resolveFunctionVar(name) < 0 {
-			c.emitWithVar(OpWithPutVar, name)
+		case c.evalVarDynamic:
+			// Never one of this frame's locals: those are all lexical.
+			c.storeVarEnv(name)
 			return
 		}
 		slot := c.declareVar(name, false)
@@ -639,7 +615,6 @@ func (c *compiler) compileFunc(n *Node) {
 			isGenerator:    n.Flags&fnGenerator != 0,
 			isClassCtor:    n.Flags&fnClassCtor != 0,
 			isClassElement: n.Flags&(fnClassBody|fnClassCtor) != 0,
-			classIsDerived: c.pendingClassDerived,
 			isMethod:       n.Flags&(fnMethod|fnGetter|fnSetter) != 0 && n.Flags&fnClassCtor == 0,
 			isStrict:       c.fn.isStrict,
 			metaCell:       c.fn.metaCell,
@@ -658,12 +633,14 @@ func (c *compiler) compileFunc(n *Node) {
 	child.classFields = c.pendingClassFields
 	child.classDerived = c.pendingClassDerived
 	child.fieldKeys = c.pendingFieldKeys
+	child.fieldDecor, child.accessorKeys = c.pendingFieldDecor, c.pendingAccessorKeys
+	c.pendingFieldDecor, c.pendingAccessorKeys = nil, nil
+	child.sharedFieldInit, child.fieldInitFn = c.pendingSharedInit, c.pendingFieldInitFn
+	c.pendingSharedInit, c.pendingFieldInitFn = false, false
 	child.fn.isDerivedCtor = child.classDerived && child.fn.isClassCtor
-	child.staticSuper = c.pendingStaticSuper
 	c.pendingClassFields = nil
 	c.pendingClassDerived = false
 	c.pendingFieldKeys = nil
-	c.pendingStaticSuper = false
 	child.compileFunctionBody(n)
 	if child.err != nil {
 		if c.err == nil {
@@ -730,6 +707,7 @@ func (c *compiler) compileFunctionBody(n *Node) {
 			collectBindingNames(param, c.paramNames)
 		}
 	}
+
 	if n.Flags&fnArrow == 0 {
 		c.paramNames["arguments"] = true
 	}
@@ -810,6 +788,7 @@ func (c *compiler) compileFunctionBody(n *Node) {
 			if p.Left != nil && p.Left.Kind == NIdent {
 				// Rename the slot to the parameter name for direct reference.
 				c.locals[slot].name = p.Left.Str
+				nameAnonExpr(p.Right, p.Left.Str)
 				defaults = append(defaults, deferredDefault{slot, p.Right, i})
 				ordered = append(ordered, orderedParam{slot, i, p.Right})
 			} else {
@@ -917,6 +896,13 @@ func (c *compiler) compileFunctionBody(n *Node) {
 		c.emitOpU16(OpPutLocal, uint16(slot))
 	}
 
+	// A base class constructor initializes its instance fields on `this` as part of
+	// [[Construct]], before any of its own code runs — the parameter list included.
+	// (A derived ctor does it after super() instead — see compileSuperCall.)
+	if c.fn.isClassCtor && !c.classDerived || c.fieldInitFn {
+		c.emitInstanceFieldInit()
+	}
+
 	// Rest parameter: collect args[restIndex:] into an array, then bind it (a
 	// plain name) or destructure it (a `...[a,b]` / `...{a}` pattern).
 	if restParam != nil {
@@ -998,20 +984,24 @@ func (c *compiler) compileFunctionBody(n *Node) {
 		names := map[string]bool{}
 		collectVarFuncNamesMode(n.Body.Args, names, c.fn.isStrict)
 		for name := range names {
-			if c.resolveLocal(name) < 0 {
+			slot := c.resolveLocal(name)
+			if slot < 0 {
 				c.addLocal(name, false)
+				continue
+			}
+			// With expressions in the parameter list the body has a variable
+			// environment of its own, and a var that names a parameter (or
+			// `arguments`) is another binding, starting out with its value. Only a
+			// closure made by one of those expressions can tell.
+			if c.locals[slot].captured && !c.locals[slot].selfName && hasNonSimpleParams(n) {
+				c.emitOpU16(OpGetLocal, uint16(slot))
+				c.emitOpU16(OpPutLocal, uint16(c.addLocal(name, false)))
 			}
 		}
 		c.checkBlockDeclConflicts(n.Body.Args, false)
 		c.checkParamLexicalConflict(n)
 		c.hoistLexicals(n.Body.Args)
 		c.hoistFunctions(n.Body.Args, false)
-		// A base class constructor initializes its instance fields on `this`
-		// before the body runs. (A derived ctor does it after super() instead —
-		// see compileSuperCall.)
-		if c.fn.isClassCtor && !c.classDerived {
-			c.emitInstanceFieldInit()
-		}
 		if c.fn.isGenerator {
 			// Generator body barrier: parameters (above) are instantiated eagerly at
 			// call time, then the coroutine suspends here so the body proper does not
@@ -1065,7 +1055,7 @@ func (c *compiler) compileFunctionBody(n *Node) {
 		// A class constructor's implicit completion returns its (possibly
 		// super-rebound) `this`, so subclassing an exotic native yields the object
 		// super() constructed rather than the pre-allocated ordinary one.
-		if c.fn.isClassCtor {
+		if c.fn.isClassCtor && !c.fn.isDerivedCtor { // a derived one's is derivedCtorReturn's business
 			if slot := c.resolveLocal("*this*"); slot >= 0 {
 				c.emitOpU16(OpGetLocal, uint16(slot))
 				c.emit(OpReturn)
@@ -1233,8 +1223,7 @@ func (c *compiler) compileTailCall(n *Node) bool {
 	if n.Left != nil && n.Left.Kind == NIdent && n.Left.Str == "super" {
 		return false
 	}
-	if n.Left != nil && n.Left.Kind == NMember && n.Left.Left != nil &&
-		n.Left.Left.Kind == NIdent && n.Left.Left.Str == "super" {
+	if isSuperMember(n.Left) {
 		return false
 	}
 	if n.Left != nil && n.Left.Kind == NMember {
@@ -1275,8 +1264,7 @@ func (c *compiler) compileCall(n *Node) {
 		c.compileSuperCall(n)
 		return
 	}
-	if n.Left != nil && n.Left.Kind == NMember && n.Left.Left != nil &&
-		n.Left.Left.Kind == NIdent && n.Left.Left.Str == "super" {
+	if isSuperMember(n.Left) {
 		c.compileSuperMethodCall(n)
 		return
 	}

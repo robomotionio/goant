@@ -17,7 +17,9 @@ func (rt *Runtime) getDisposeMethod(resource Value, async bool) (Value, *ThrowEr
 		}
 		m = mv
 	}
+	fromSync := false
 	if m.IsNullish() && rt.symDispose != 0 {
+		fromSync = async
 		mv, e := rt.getElement(resource, rt.symDispose)
 		if e != nil {
 			return mkundef(), e
@@ -26,6 +28,18 @@ func (rt *Runtime) getDisposeMethod(resource Value, async bool) (Value, *ThrowEr
 	}
 	if !rt.isCallable(m) {
 		return mkundef(), rt.typeError("resource is not disposable")
+	}
+	if fromSync {
+		// What a synchronous method returns is nobody's business, a promise
+		// included: it is not waited for.
+		sync := m
+		m = rt.newNativeFunc("", 0, func(rt *Runtime, this Value, _ []Value) (Value, *ThrowError) {
+			if _, e := rt.callValue(sync, this, nil); e != nil {
+				return rt.rejectedPromise(e.Value), nil
+			}
+			return rt.resolvedPromise(mkundef()), nil
+		})
+		rt.holdCaptures(m, []Value{sync})
 	}
 	return m, nil
 }
@@ -145,9 +159,10 @@ func (rt *Runtime) disposeEntries(entries, completion Value) Value {
 
 // suppressDisposalError folds a new disposal error into the running completion:
 // the first error stands alone; each later one wraps the previous completion as
-// its [[Suppressed]] value.
+// its [[Suppressed]] value. A completion that is not a throw is the empty Value,
+// undefined being a value that can be thrown.
 func (rt *Runtime) suppressDisposalError(err, previous Value) Value {
-	if previous.IsUndefined() {
+	if previous.IsEmpty() {
 		return err
 	}
 	return rt.makeSuppressedError(err, previous)

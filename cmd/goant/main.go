@@ -27,7 +27,7 @@ func main() {
 		parse   = flag.Bool("parse", false, "parse only; report syntax errors")
 		disasm  = flag.Bool("disasm", false, "disassemble compiled bytecode")
 		module  = flag.Bool("module", false, "run the file as a Module (strict, this===undefined)")
-		prelude = flag.String("prelude", "", "comma-separated script files to run (as scripts) before the module")
+		prelude = flag.String("prelude", "", "comma-separated script files to run (as scripts, in the same realm) before the file")
 		modBase = flag.String("module-base", "", "directory that import specifiers resolve against (for scripts using import())")
 		cpuProf = flag.String("cpuprofile", "", "write a CPU profile to this file")
 		jit     = flag.Bool("jit", true, "run the compiled tier (GOANT_JIT overrides; an explicit -jit wins over both)")
@@ -164,26 +164,32 @@ func main() {
 			os.Exit(1)
 		}
 	case *module:
-		// Run prelude scripts (harness globals) into the same realm first.
-		if *prelude != "" {
-			for _, pf := range strings.Split(*prelude, ",") {
-				if pf == "" {
-					continue
-				}
-				data, err := os.ReadFile(pf)
-				if err != nil {
-					fatal(err)
-				}
-				if _, err := rt.RunString(pf, string(data)); err != nil {
-					reportAndExit(err)
-				}
-			}
-		}
+		runPrelude(rt, *prelude)
 		if _, err := rt.RunModule(name, src); err != nil {
 			reportAndExit(err)
 		}
 	default:
+		runPrelude(rt, *prelude)
 		if _, err := rt.RunString(name, src); err != nil {
+			reportAndExit(err)
+		}
+	}
+}
+
+// runPrelude runs each of a comma-separated list of files as a Script of its
+// own, into the realm the main file is about to run in. Separate scripts rather
+// than one concatenated source, because a directive prologue governs the script
+// it opens: a strict test must not make the harness it runs on strict too.
+func runPrelude(rt *engine.Runtime, files string) {
+	for _, pf := range strings.Split(files, ",") {
+		if pf == "" {
+			continue
+		}
+		data, err := os.ReadFile(pf)
+		if err != nil {
+			fatal(err)
+		}
+		if _, err := rt.RunString(pf, string(data)); err != nil {
 			reportAndExit(err)
 		}
 	}

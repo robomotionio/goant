@@ -43,6 +43,9 @@ func (rt *Runtime) deferredNamespace(m *moduleRecord) Value {
 			if e := rt.runDeferred(m); e != nil {
 				return mkundef(), e
 			}
+			if t.sourceOf != nil {
+				return t.sourceOf.source, nil
+			}
 			if t.namespaceOf != nil {
 				if t.deferred {
 					return rt.deferredNamespace(t.namespaceOf), nil
@@ -177,44 +180,44 @@ func (rt *Runtime) runDeferred(m *moduleRecord) *ThrowError {
 	// would run something twice, and waiting is not something a property read can
 	// do. Neither is an answer, so there is no answer, and the check happens
 	// BEFORE any of it runs: a subgraph that cannot finish must not half-start.
-	if rt.evaluatingWithin(m, map[*moduleRecord]bool{}) {
+	if !rt.readyForSyncExecution(m, map[*moduleRecord]bool{}) {
 		return rt.typeError("cannot access a deferred module while it is being evaluated")
 	}
-	_, _, err := rt.innerModuleEvaluation(m, nil, 0)
+	stack, _, err := rt.innerModuleEvaluation(m, nil, 0)
 	if err != nil {
-		// Remember it on the module itself, so the second touch reports the same
-		// failure rather than trying to run the body again.
-		if m.status != modErrored {
-			m.status, m.evalErr = modErrored, err
+		// Remember it, so the second touch reports the same failure rather than
+		// trying to run the body again.
+		for _, x := range append(stack, m) {
+			if x.status != modErrored {
+				x.status, x.evalErr = modErrored, err
+			}
 		}
 		return err
 	}
 	return nil
 }
 
-// evaluatingWithin reports whether anything m would have to run is running
-// already. Deferred requests are not walked: evaluating m does not evaluate
-// them, so whatever state they are in is not m's problem.
-func (rt *Runtime) evaluatingWithin(m *moduleRecord, seen map[*moduleRecord]bool) bool {
-	if m == nil || seen[m] {
-		return false
-	}
-	seen[m] = true
-	if m.status == modEvaluating || m.status == modEvaluatingAsync {
+// readyForSyncExecution is ReadyForSyncExecution: whether everything m names, in
+// whatever phase, is either finished or can be started and finished now. The
+// phase does not matter because a deferred dependency can be touched by the code
+// about to run just as well.
+func (rt *Runtime) readyForSyncExecution(m *moduleRecord, seen map[*moduleRecord]bool) bool {
+	if m == nil || m.fn == nil || seen[m] {
 		return true
 	}
-	if m.status.settled() {
+	seen[m] = true
+	if m.sccEvaluated() {
+		return true
+	}
+	if m.status == modEvaluating || m.status == modEvaluatingAsync || m.fn.usesAwait {
 		return false
 	}
 	for _, req := range m.requestedWith() {
-		if req.deferred {
-			continue
-		}
 		if dep, ok := rt.modules[rt.resolveSpecifier(req.key, m.path)]; ok {
-			if rt.evaluatingWithin(dep, seen) {
-				return true
+			if !rt.readyForSyncExecution(dep, seen) {
+				return false
 			}
 		}
 	}
-	return false
+	return true
 }

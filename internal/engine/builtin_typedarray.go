@@ -319,7 +319,9 @@ func (rt *Runtime) taCurrentLen(o *object) int {
 
 // taFixedLength implements IsTypedArrayFixedLength(O): a length-tracking view,
 // or any view over a resizable (non-shared) buffer, is NOT fixed length — its
-// [[PreventExtensions]] returns false, so it can be neither sealed nor frozen.
+// [[PreventExtensions]] returns false, so it can be neither sealed nor frozen. A
+// growable shared buffer never shrinks, so a view with a length of its own keeps
+// it.
 func (rt *Runtime) taFixedLength(o *object) bool {
 	t := o.ta
 	if t == nil {
@@ -329,7 +331,7 @@ func (rt *Runtime) taFixedLength(o *object) bool {
 		return false
 	}
 	b := t.bufPtr
-	return b == nil || !b.abResizable()
+	return b == nil || !b.abResizable() || b.abShared()
 }
 
 // validateTypedArray implements ValidateTypedArray(O): O must be a TypedArray
@@ -679,6 +681,91 @@ func (rt *Runtime) newTypedArray(kind taKind, args []Value) (Value, *ThrowError)
 	return tv, nil
 }
 
+// bufferSlice is ArrayBuffer.prototype.slice and SharedArrayBuffer.prototype
+// .slice, which are one algorithm over two types that refuse each other. The
+// shared one is never detached or immutable, so those tests cannot fire for it.
+func (rt *Runtime) bufferSlice(this Value, args []Value, shared bool) (Value, *ThrowError) {
+	name := "ArrayBuffer"
+	if shared {
+		name = "SharedArrayBuffer"
+	}
+	o := rt.objPtr(this)
+	if o == nil || !o.abObj || o.abShared() != shared {
+		return mkundef(), rt.typeError(name + ".prototype.slice on incompatible receiver")
+	}
+	if o.abuf == nil {
+		return mkundef(), rt.typeError("Cannot slice a detached ArrayBuffer")
+	}
+	n := len(o.abuf)
+	// ToIntegerOrInfinity + clamp to [0, n]; undefined end defaults to n.
+	clamp := func(v Value, def int) (int, *ThrowError) {
+		if v.IsUndefined() {
+			return def, nil
+		}
+		d, e := rt.toIntegerOrInfinity(v)
+		if e != nil {
+			return 0, e
+		}
+		switch {
+		case math.IsInf(d, -1):
+			return 0, nil
+		case math.IsInf(d, 1):
+			return n, nil
+		}
+		k := int(d)
+		if k < 0 {
+			if k += n; k < 0 {
+				k = 0
+			}
+		} else if k > n {
+			k = n
+		}
+		return k, nil
+	}
+	first, e := clamp(arg(args, 0), 0)
+	if e != nil {
+		return mkundef(), e
+	}
+	final, e := clamp(arg(args, 1), n)
+	if e != nil {
+		return mkundef(), e
+	}
+	newLen := final - first
+	if newLen < 0 {
+		newLen = 0
+	}
+	// SpeciesConstructor(O, %ArrayBuffer%) builds the result.
+	def, _ := rt.getField(rt.global, name)
+	ctor, e := rt.speciesConstructor(this, def)
+	if e != nil {
+		return mkundef(), e
+	}
+	nbV, e := rt.construct(ctor, []Value{mknum(float64(newLen))})
+	if e != nil {
+		return mkundef(), e
+	}
+	nb := rt.objPtr(nbV)
+	if nb == nil || !nb.abObj || nb.abShared() != shared || (!shared && !rt.isArrayBufferValue(nbV)) { // covers non-buffer and detached results
+		return mkundef(), rt.typeError(name + " species constructor did not return one")
+	}
+	if nbV == this {
+		return mkundef(), rt.typeError(name + " species constructor returned the same buffer")
+	}
+	if rt.abIsImmutable(nb) {
+		return mkundef(), rt.typeError(name + " species constructor returned an immutable buffer")
+	}
+	if len(nb.abuf) < newLen {
+		return mkundef(), rt.typeError(name + " species constructor returned too small a buffer")
+	}
+	if o.abuf == nil { // the species constructor may have detached the source
+		return mkundef(), rt.typeError("The source ArrayBuffer was detached during slice")
+	}
+	// first+newLen (not final): when start exceeds end, newLen is 0 and final
+	// may be < first, which would make o.abuf[first:final] panic.
+	copy(nb.abuf, o.abuf[first:first+newLen])
+	return nbV, nil
+}
+
 func (rt *Runtime) isArrayBufferValue(v Value) bool {
 	o := rt.objPtr(v)
 	return o != nil && o.abuf != nil && o.ta == nil && o.dv() == nil
@@ -915,7 +1002,7 @@ func (rt *Runtime) initArrayBufferBuiltin() {
 	transfer := func(preserveResizability bool) nativeFunc {
 		return func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 			o := rt.objPtr(this)
-			if o == nil || (o.ta != nil || o.dv() != nil) {
+			if o == nil || !o.abObj || o.abShared() {
 				return mkundef(), rt.typeError("ArrayBuffer.prototype.transfer on incompatible receiver")
 			}
 			newLen := len(o.abuf)
@@ -1046,81 +1133,7 @@ func (rt *Runtime) initArrayBufferBuiltin() {
 		return mkundef(), nil
 	})
 	rt.defMethod(po, "slice", 2, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		o := rt.objPtr(this)
-		if o == nil || !o.abObj || o.abShared() {
-			return mkundef(), rt.typeError("ArrayBuffer.prototype.slice on incompatible receiver")
-		}
-		if o.abuf == nil {
-			return mkundef(), rt.typeError("Cannot slice a detached ArrayBuffer")
-		}
-		n := len(o.abuf)
-		// ToIntegerOrInfinity + clamp to [0, n]; undefined end defaults to n.
-		clamp := func(v Value, def int) (int, *ThrowError) {
-			if v.IsUndefined() {
-				return def, nil
-			}
-			d, e := rt.toIntegerOrInfinity(v)
-			if e != nil {
-				return 0, e
-			}
-			switch {
-			case math.IsInf(d, -1):
-				return 0, nil
-			case math.IsInf(d, 1):
-				return n, nil
-			}
-			k := int(d)
-			if k < 0 {
-				if k += n; k < 0 {
-					k = 0
-				}
-			} else if k > n {
-				k = n
-			}
-			return k, nil
-		}
-		first, e := clamp(arg(args, 0), 0)
-		if e != nil {
-			return mkundef(), e
-		}
-		final, e := clamp(arg(args, 1), n)
-		if e != nil {
-			return mkundef(), e
-		}
-		newLen := final - first
-		if newLen < 0 {
-			newLen = 0
-		}
-		// SpeciesConstructor(O, %ArrayBuffer%) builds the result.
-		def, _ := rt.getField(rt.global, "ArrayBuffer")
-		ctor, e := rt.speciesConstructor(this, def)
-		if e != nil {
-			return mkundef(), e
-		}
-		nbV, e := rt.construct(ctor, []Value{mknum(float64(newLen))})
-		if e != nil {
-			return mkundef(), e
-		}
-		nb := rt.objPtr(nbV)
-		if !rt.isArrayBufferValue(nbV) { // covers non-ArrayBuffer and detached results
-			return mkundef(), rt.typeError("ArrayBuffer species constructor did not return an ArrayBuffer")
-		}
-		if nbV == this {
-			return mkundef(), rt.typeError("ArrayBuffer species constructor returned the same ArrayBuffer")
-		}
-		if rt.abIsImmutable(nb) {
-			return mkundef(), rt.typeError("ArrayBuffer species constructor returned an immutable ArrayBuffer")
-		}
-		if len(nb.abuf) < newLen {
-			return mkundef(), rt.typeError("ArrayBuffer species constructor returned too small a buffer")
-		}
-		if o.abuf == nil { // the species constructor may have detached the source
-			return mkundef(), rt.typeError("The source ArrayBuffer was detached during slice")
-		}
-		// first+newLen (not final): when start exceeds end, newLen is 0 and final
-		// may be < first, which would make o.abuf[first:final] panic.
-		copy(nb.abuf, o.abuf[first:first+newLen])
-		return nbV, nil
+		return rt.bufferSlice(this, args, false)
 	})
 	po.defineAccessor("maxByteLength", rt.newNativeFunc("get maxByteLength", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		o := rt.objPtr(this)
@@ -2108,6 +2121,20 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 					count = 0
 				}
 			}
+			// The same element type means the bytes are copied, not the values: a
+			// NaN keeps its payload. One at a time and upwards, which is what the
+			// result is when the species hands back a view of this very buffer.
+			if oo := rt.objPtr(out); count > 0 && oo != nil && oo.ta != nil && oo.ta.kind == o.ta.kind {
+				size := o.ta.size()
+				src := rt.taBytes(o.ta)[o.ta.byteOffset+start*size:]
+				dst := rt.taBytes(oo.ta)[oo.ta.byteOffset:]
+				n := min(count*size, len(src), rt.taCurrentLen(oo)*size)
+				rt.noteSharedMutationOf(oo)
+				for i := 0; i < n; i++ {
+					dst[i] = src[i]
+				}
+				return out, nil
+			}
 			for i := 0; i < count; i++ {
 				el, _ := rt.taGet(o, start+i)
 				if err := rt.setElement(out, mknum(float64(i)), el); err != nil {
@@ -2223,10 +2250,7 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 		}
 		return this, nil
 	})
-	m("set", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		if e := rt.taWriteImmutable(this); e != nil {
-			return mkundef(), e
-		}
+	setImpl := func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		o := rt.objPtr(this)
 		// targetOffset = ToIntegerOrInfinity(offset); a negative offset throws.
 		offN, e := rt.toNumber(arg(args, 1))
@@ -2316,6 +2340,17 @@ func (rt *Runtime) defineTypedArrayMethods(tp *object) {
 			}
 		}
 		return mkundef(), nil
+	}
+	// Not through m: a detached receiver is only noticed after the offset has been
+	// coerced.
+	rt.defMethod(tp, "set", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+		if o := rt.objPtr(this); o == nil || o.ta == nil {
+			return mkundef(), rt.typeError("TypedArray.prototype.set called on an incompatible receiver")
+		}
+		if e := rt.taWriteImmutable(this); e != nil {
+			return mkundef(), e
+		}
+		return setImpl(rt, this, args)
 	})
 	m("sort", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		cmp := arg(args, 0)

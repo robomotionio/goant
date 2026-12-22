@@ -67,6 +67,7 @@ var re2Patterns = []struct {
 	{`(a*)*`, "", false},            // nullable body with a capture
 	{`(a?)+b`, "", false},           // ditto
 	{`(?:(a)|)*`, "", false},        // ditto, nested
+	{`((a)|b)+`, "", false},         // an iteration that would have to reset a capture
 	{`^a$`, "m", false},             // multiline
 	{`\u{1F600}`, "u", false},       // unicode mode
 	{`\p{L}`, "u", false},           // property escape
@@ -79,7 +80,6 @@ var re2Patterns = []struct {
 
 	// Accepted, and worth pinning: these are the shapes most likely to drift.
 	{`(?:a*)*b`, "", true},   // nullable body, but nothing to capture
-	{`((a)|b)+`, "", true},   // stale capture from an earlier iteration
 	{`[]`, "", true},         // matches nothing
 	{`[^]`, "", true},        // matches anything
 	{`a{2,4}?`, "", true},    // lazy counted repeat

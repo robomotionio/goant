@@ -374,7 +374,7 @@ func jitMachineCallable(fn *svFunc) bool {
 // knows the other's number when it is emitted — so a site that calls a function
 // of a different arity keeps the old path, where the runtime reconciles the two.
 func (rt *Runtime) jitFillSite(site *jitCallSite, callerStrict bool, callee Value, fn *svFunc, cl *closure) {
-	if site == nil || site.dead || fn == nil || cl == nil {
+	if site == nil || site.dead || fn == nil || cl == nil || rt.callerChain {
 		return
 	}
 	// The bisect knob, and it earned its place: with the whole tier on and every

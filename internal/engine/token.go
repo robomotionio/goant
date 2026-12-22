@@ -131,6 +131,7 @@ const (
 	TokTemplate
 	TokArrow
 	TokHash
+	TokAt // the `@` of a decorator
 	TokMax
 )
 

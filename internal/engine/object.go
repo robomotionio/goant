@@ -40,6 +40,9 @@ type objFlags struct {
 	// no cache depends on carries no flag and pays nothing. Set by
 	// icProtoHolder, never cleared — a prototype stays one.
 	usedAsProto bool
+	// lateNewTargetProto marks a built-in constructor that reads
+	// new.target.prototype itself, through newTargetProtoE.
+	lateNewTargetProto bool
 }
 
 // extraSlot is one internal slot entry (ant ant_extra_slot_t).
@@ -54,6 +57,13 @@ type object struct {
 	// objects as *object — and the collector, reaching one that way, has no
 	// other means of naming the cell it must keep. See collect.go.
 	self Handle
+
+	// realm is a function's [[Realm]], as an index into agentState.realms: whose
+	// global a sloppy `this` becomes, whose TypeError it throws, whose
+	// %Array.prototype% its literals inherit from. Meaningful on functions only.
+	// It sits in the four bytes self leaves before the next word, so it costs an
+	// object nothing.
+	realm uint32
 
 	proto Value
 	shape *shape
@@ -167,6 +177,9 @@ type objectExt struct {
 
 	// gen is set for generator objects (their suspended coroutine).
 	gen *genState
+
+	// helper is set for Iterator Helper objects (their suspended step).
+	helper *iterHelper
 
 	// argMap is the [[ParameterMap]] of a mapped arguments object: the indices
 	// that alias their function's formal parameters (see arguments.go).
@@ -1074,6 +1087,11 @@ func (rt *Runtime) defineMethodComputed(target, key, accFn Value, flags byte) *T
 	k, e := rt.toPropertyKey(key)
 	if e != nil {
 		return e
+	}
+	if flags == 3 && (o.proxy != nil || !o.flags.extensible || target.Type() == TArr || target.Type() == TTypedArray) {
+		// A class field can be defined on anything a base constructor returned, and
+		// on these CreateDataPropertyOrThrow is not just adding a slot.
+		return rt.createDataProperty(target, k, accFn)
 	}
 	if k.IsSymbol() {
 		sym := k.handle()

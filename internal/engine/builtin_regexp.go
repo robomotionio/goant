@@ -127,63 +127,56 @@ func (rt *Runtime) initRegExpBuiltin() {
 				return p, nil
 			}
 		}
-		pattern := ""
-		flags := ""
+		// P and F, uncoerced: undefined stands for the empty string in both.
+		P, F := p, flagsArg
 		if o := rt.objPtr(p); o != nil && o.regex() != nil {
-			// A native RegExp: use its compiled source/flags directly.
-			pattern = o.regex().Source
-			flags = o.regex().Flags
+			// A native RegExp: use its original source/flags directly.
+			P = rt.newString(o.regex().Source)
+			if F.IsUndefined() {
+				F = rt.newString(o.regex().Flags)
+			}
 		} else if patternIsRegExp {
 			// A RegExp-like object (or Proxy): read source (and flags, unless
 			// overridden) via [[Get]] rather than coercing the object to a string.
-			srcV, e := rt.getField(p, "source")
-			if e != nil {
+			if P, e = rt.getField(p, "source"); e != nil {
 				return mkundef(), e
 			}
-			if !srcV.IsUndefined() { // RegExpInitialize: undefined -> ""
-				sv, e := rt.toStringValue(srcV)
-				if e != nil {
+			if F.IsUndefined() {
+				if F, e = rt.getField(p, "flags"); e != nil {
 					return mkundef(), e
 				}
-				pattern = rt.strGo(sv)
 			}
-			if flagsArg.IsUndefined() {
-				fV, e := rt.getField(p, "flags")
-				if e != nil {
-					return mkundef(), e
-				}
-				if !fV.IsUndefined() {
-					fv, e := rt.toStringValue(fV)
-					if e != nil {
-						return mkundef(), e
-					}
-					flags = rt.strGo(fv)
-				}
-			}
-		} else if !p.IsUndefined() {
-			s, e := rt.toStringValue(p)
-			if e != nil {
-				return mkundef(), e
-			}
-			pattern = rt.strGo(s)
 		}
-		if !flagsArg.IsUndefined() {
-			s, e := rt.toStringValue(flagsArg)
+		// RegExpAlloc reads new.target.prototype between choosing P and F and
+		// coercing them.
+		newProto, e := rt.newTargetProtoE(rt.regexpProto)
+		if e != nil {
+			return mkundef(), e
+		}
+		pattern, flags := "", ""
+		if !P.IsUndefined() {
+			v, e := rt.toStringValue(P)
 			if e != nil {
 				return mkundef(), e
 			}
-			flags = rt.strGo(s)
+			pattern = rt.strGo(v)
+		}
+		if !F.IsUndefined() {
+			v, e := rt.toStringValue(F)
+			if e != nil {
+				return mkundef(), e
+			}
+			flags = rt.strGo(v)
 		}
 		rv, e := rt.newRegExp(pattern, flags)
 		if e != nil {
 			return mkundef(), e
 		}
-		if o := rt.objPtr(rv); o != nil { // honor new.target (subclassing)
-			o.proto = rt.newTargetProto(rt.regexpProto)
-		}
+		rt.objPtr(rv).proto = newProto
 		return rv, nil
 	})
 	cobj := rt.objPtr(ctor)
+	cobj.flags.lateNewTargetProto = true
 	cobj.defineOwn("prototype", proto, 0)
 	po.defineOwn("constructor", ctor, attrWritable|attrConfigurable)
 	// RegExp.escape(S): escape a string for literal use in a pattern (ES2025).
@@ -380,6 +373,10 @@ func (rt *Runtime) initRegExpBuiltin() {
 		if this.IsNullish() || !this.IsObjectType() {
 			return mkundef(), rt.typeError("Method RegExp.prototype[Symbol.split] called on incompatible receiver")
 		}
+		sv, e := rt.toStringValue(arg(args, 0))
+		if e != nil {
+			return mkundef(), e
+		}
 		// SpeciesConstructor(this, %RegExp%) supplies the splitter.
 		C, e := rt.speciesConstructor(this, rt.regexpCtor)
 		if e != nil {
@@ -393,8 +390,9 @@ func (rt *Runtime) initRegExpBuiltin() {
 		if e != nil {
 			return mkundef(), e
 		}
-		newFlags := rt.strGo(flagsS)
-		unicode := strings.Contains(newFlags, "u")
+		flags := rt.strGo(flagsS)
+		unicode := strings.ContainsAny(flags, "uv")
+		newFlags := flags
 		if !strings.Contains(newFlags, "y") {
 			newFlags += "y"
 		}
@@ -402,21 +400,31 @@ func (rt *Runtime) initRegExpBuiltin() {
 		if e != nil {
 			return mkundef(), e
 		}
+		limit := int64(1<<32 - 1)
+		if lv := arg(args, 1); !lv.IsUndefined() {
+			ln, e := rt.toNumber(lv)
+			if e != nil {
+				return mkundef(), e
+			}
+			limit = int64(toUint32(ln))
+		}
 		// Fast path: an ordinary RegExp splitter whose `exec` is still the built-in
 		// — otherwise RegExpExec would hand the matching to user code, which the
-		// internal splitter cannot do. Chosen only AFTER Construct, whose IsRegExp
-		// step reads @@match: that getter may recompile the pattern.
+		// internal splitter cannot do. Chosen only once nothing is left to run
+		// JavaScript: IsRegExp's @@match getter may recompile the pattern, and the
+		// limit's valueOf may replace exec.
 		if re := rt.objPtr(this); re != nil && re.regex() != nil && C == rt.regexpCtor &&
+			re.regex().Flags == flags && re.regex().Source == rt.objPtr(splitter).regex().Source &&
 			rt.hasBuiltinExec(this) && rt.hasBuiltinExec(splitter) {
-			// The receiver's own compiled regex, re-read here so a recompile during
-			// Construct is honoured; the splitter differs only by the `y` flag, which
-			// the internal splitter supplies itself.
-			return rt.stringSplitRegexp(arg(args, 0), re.regex(), arg(args, 1))
+			// The receiver's compiled regex, which is the splitter's but for the `y`
+			// flag: the internal splitter searches rather than stepping, and so
+			// wants the one without it.
+			return rt.stringSplitRegexp(sv, re.regex(), limit)
 		}
 		// The splitter is driven through RegExpExec and its own lastIndex — it is
 		// sticky by construction, and the internal split has no way to honour either
 		// a user `exec` or the per-position retry the algorithm performs.
-		return rt.regexpSymbolSplitGeneric(splitter, arg(args, 0), arg(args, 1), unicode)
+		return rt.regexpSymbolSplitGeneric(splitter, sv, limit, unicode)
 	})
 	defSym(rt.symMatchAll, 1, func(this Value, args []Value) (Value, *ThrowError) {
 		if !this.IsObjectType() {
@@ -520,27 +528,17 @@ func (rt *Runtime) newRegExp(pattern, flags string) (Value, *ThrowError) {
 // (reads the individual flag getters via [[Get]]).
 func (rt *Runtime) initRegExpAccessors() {
 	po := rt.objPtr(rt.regexpProto)
-	// A built-in belongs to the realm that DEFINED it, and two things here follow
-	// from that: the receiver check in step 3.a is against this realm's
-	// %RegExp.prototype%, and a TypeError it throws is this realm's TypeError.
-	//
-	// The `rt` parameter every native receives is the CALLING realm, which is a
-	// different thing, and both were reading it. `otherRealm.RegExp.prototype`
-	// then compared equal to nothing and the error came from the wrong realm --
-	// the same mistake already fixed once for eval, which captures its defining
-	// realm for exactly this reason.
-	realm := rt
 	flagGetter := func(name string, ch byte, read func(*regexpjs.Regexp) bool) {
 		g := rt.newNativeFunc("get "+name, 0, func(_ *Runtime, this Value, args []Value) (Value, *ThrowError) {
-			o := realm.objPtr(this)
+			o := rt.objPtr(this)
 			if o == nil {
-				return mkundef(), realm.typeError("RegExp.prototype." + name + " getter called on non-object")
+				return mkundef(), rt.typeError("RegExp.prototype." + name + " getter called on non-object")
 			}
 			if o.regex() == nil {
-				if this == realm.regexpProto {
+				if this == rt.regexpProto {
 					return mkundef(), nil
 				}
-				return mkundef(), realm.typeError("RegExp.prototype." + name + " getter called on incompatible receiver")
+				return mkundef(), rt.typeError("RegExp.prototype." + name + " getter called on incompatible receiver")
 			}
 			if read != nil {
 				return mkbool(read(o.regex())), nil
@@ -561,17 +559,17 @@ func (rt *Runtime) initRegExpAccessors() {
 	flagGetter("unicodeSets", 'v', nil)
 
 	srcGetter := rt.newNativeFunc("get source", 0, func(_ *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		o := realm.objPtr(this)
+		o := rt.objPtr(this)
 		if o == nil {
-			return mkundef(), realm.typeError("RegExp.prototype.source getter called on non-object")
+			return mkundef(), rt.typeError("RegExp.prototype.source getter called on non-object")
 		}
 		if o.regex() == nil {
-			if this == realm.regexpProto {
-				return realm.internString("(?:)"), nil
+			if this == rt.regexpProto {
+				return rt.internString("(?:)"), nil
 			}
-			return mkundef(), realm.typeError("RegExp.prototype.source getter called on incompatible receiver")
+			return mkundef(), rt.typeError("RegExp.prototype.source getter called on incompatible receiver")
 		}
-		return realm.internString(nonEmptySource(o.regex().Source)), nil
+		return rt.internString(nonEmptySource(o.regex().Source)), nil
 	})
 	po.defineAccessor("source", srcGetter, mkundef(), true, false, attrConfigurable)
 
@@ -583,7 +581,7 @@ func (rt *Runtime) initRegExpAccessors() {
 	}{{"hasIndices", 'd'}, {"global", 'g'}, {"ignoreCase", 'i'}, {"multiline", 'm'}, {"dotAll", 's'}, {"unicode", 'u'}, {"unicodeSets", 'v'}, {"sticky", 'y'}}
 	flagsGetter := rt.newNativeFunc("get flags", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		if !this.IsObjectType() {
-			return mkundef(), realm.typeError("RegExp.prototype.flags getter called on non-object")
+			return mkundef(), rt.typeError("RegExp.prototype.flags getter called on non-object")
 		}
 		var b []byte
 		for _, f := range order {
@@ -748,16 +746,30 @@ func nonEmptySource(p string) string {
 	// which a []rune round-trip would replace with U+FFFD. Every character that
 	// needs escaping is ASCII except U+2028/U+2029, matched by their exact bytes;
 	// everything else is copied verbatim.
+	inClass := false // where a "/" does not end the literal
 	for i := 0; i < len(p); i++ {
 		switch c := p[i]; c {
+		case '[':
+			inClass = true
+			b.WriteByte(c)
+		case ']':
+			inClass = false
+			b.WriteByte(c)
 		case '\\': // keep an escape sequence intact (do not re-escape its operand)
-			b.WriteByte('\\')
-			if i+1 < len(p) {
+			// Unless what it escapes is a line terminator, which a literal cannot
+			// hold even so: the backslash then serves the escape written for it.
+			if i+1 < len(p) && !lineTerminatorAt(p, i+1) {
 				i++
+				b.WriteByte('\\')
 				b.WriteByte(p[i]) // continuation bytes fall through to default
+			} else if i+1 >= len(p) {
+				b.WriteByte('\\')
 			}
 		case '/':
-			b.WriteString("\\/")
+			if !inClass {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
 		case '\n':
 			b.WriteString("\\n")
 		case '\r':
@@ -777,6 +789,12 @@ func nonEmptySource(p string) string {
 		}
 	}
 	return b.String()
+}
+
+// lineTerminatorAt reports whether the WTF-8 string s has a LineTerminator at i.
+func lineTerminatorAt(s string, i int) bool {
+	return s[i] == '\n' || s[i] == '\r' ||
+		s[i] == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9)
 }
 
 // regexpExec runs RegExp.prototype.exec, returning a match-result array or null.
@@ -961,7 +979,6 @@ func (rt *Runtime) regexpExec(this, strVal Value) (Value, *ThrowError) {
 		return mkundef(), e
 	}
 	slen := rt.strLen16(s)
-	re := o.regex()
 
 	// lastIndex = ToLength(Get(R, "lastIndex")) — always read (observable via a
 	// getter), used as the search start only for a global/sticky regexp.
@@ -973,6 +990,8 @@ func (rt *Runtime) regexpExec(this, strVal Value) (Value, *ThrowError) {
 	if e != nil {
 		return mkundef(), e
 	}
+	// Read after the coercion, which can run compile() on this very object.
+	re := o.regex()
 	lastIndex := 0
 	switch {
 	case lif <= 0:
@@ -1359,9 +1378,6 @@ func (rt *Runtime) initStringRegexpMethods() {
 				return rt.callValue(m, sep, []Value{this, arg(args, 1)})
 			}
 		}
-		if o := rt.objPtr(sep); o != nil && o.regex() != nil {
-			return rt.stringSplitRegexp(this, o.regex(), arg(args, 1))
-		}
 		return rt.stringSplitString(this, args)
 	})
 }
@@ -1690,22 +1706,10 @@ func (rt *Runtime) regexpSymbolReplace(rx, strVal, repl Value) (Value, *ThrowErr
 // regexpSymbolSplitGeneric is the fully generic RegExp.prototype[@@split] path
 // (22.2.6.14) for a splitter that is not a native RegExp: it drives matches via
 // the abstract RegExpExec so every access is observable.
-func (rt *Runtime) regexpSymbolSplitGeneric(splitter, strVal, limitV Value, unicode bool) (Value, *ThrowError) {
-	sV, e := rt.toStringValue(strVal)
-	if e != nil {
-		return mkundef(), e
-	}
+func (rt *Runtime) regexpSymbolSplitGeneric(splitter, sV Value, lim int64, unicode bool) (Value, *ThrowError) {
 	S := rt.strUTF16(sV)
 	res := rt.newArray()
 	ro := rt.objPtr(res)
-	lim := int64(1)<<32 - 1
-	if !limitV.IsUndefined() {
-		ln, e := rt.toNumber(limitV) // ToUint32, propagating a throwing valueOf
-		if e != nil {
-			return mkundef(), e
-		}
-		lim = int64(toUint32(ln))
-	}
 	if lim == 0 {
 		return res, nil
 	}
@@ -2002,24 +2006,10 @@ func namedFromMap(named map[string]string) (bool, func(string) (string, *ThrowEr
 }
 
 // stringSplitRegexp implements String.prototype.split with a regex separator.
-func (rt *Runtime) stringSplitRegexp(this Value, re *regexpjs.Regexp, limitV Value) (Value, *ThrowError) {
-	s, e := rt.toStringValue(this)
-	if e != nil {
-		return mkundef(), e
-	}
+func (rt *Runtime) stringSplitRegexp(s Value, re *regexpjs.Regexp, limit int64) (Value, *ThrowError) {
 	input := rt.strUTF16(s)
 	res := rt.newArray()
 	ro := rt.objPtr(res)
-	// lim = (limit is undefined) ? 2^32-1 : ToUint32(limit); a throwing coercion
-	// propagates.
-	var limit int64 = 1<<32 - 1
-	if !limitV.IsUndefined() {
-		ln, e := rt.toNumber(limitV)
-		if e != nil {
-			return mkundef(), e
-		}
-		limit = int64(toUint32(ln))
-	}
 	if limit == 0 {
 		return res, nil
 	}
@@ -2041,7 +2031,12 @@ func (rt *Runtime) stringSplitRegexp(this Value, re *regexpjs.Regexp, limitV Val
 		}
 		end := m.Index + m.Groups[0].Length
 		if end == last {
+			// By a whole character: a Unicode pattern never matches from the middle
+			// of a surrogate pair, and a search asked to start there backs up.
 			pos = m.Index + 1
+			if re.Unicode && pos < len(input) && input[pos-1]&^0x3FF == 0xD800 && input[pos]&^0x3FF == 0xDC00 {
+				pos++
+			}
 			continue
 		}
 		rt.arraySet(ro, ro.arrLen, rt.newString(utf16RunesToString(input[last:m.Index])))

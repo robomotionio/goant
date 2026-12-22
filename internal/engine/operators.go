@@ -62,6 +62,13 @@ func (rt *Runtime) isUnscopable(obj Value, name string) (bool, *ThrowError) {
 }
 
 func (rt *Runtime) deleteElement(obj, key Value) (bool, *ThrowError) {
+	if key.IsObjectLike() && !obj.IsNullish() {
+		pk, e := rt.toPropertyKey(key)
+		if e != nil {
+			return false, e
+		}
+		key = pk
+	}
 	if rt.deferredNamespaces != nil && !key.IsSymbol() {
 		if o := rt.objPtr(obj); o != nil {
 			if e := rt.deferredAt(o, rt.strGo(key)); e != nil {
@@ -72,6 +79,16 @@ func (rt *Runtime) deleteElement(obj, key Value) (bool, *ThrowError) {
 	rt.noteSharedMutation(obj)
 	if obj.IsNullish() {
 		return false, rt.typeError("cannot delete property of " + rt.nullishName(obj))
+	}
+	if obj.IsString() && !key.IsSymbol() {
+		// The String object ToObject makes has "length" and its code units as own
+		// non-configurable properties; everything else about it is new and empty.
+		w, e := rt.toObjectValue(obj)
+		if e != nil {
+			return false, e
+		}
+		_, exists, e := rt.ownKeyEnumerable(w, rt.toPropertyKeyValue(key))
+		return !exists, e
 	}
 	if o := rt.objPtr(obj); o != nil && o.proxy != nil {
 		return rt.proxyDelete(o.proxy, rt.toPropertyKeyValue(key))
@@ -144,6 +161,13 @@ func (rt *Runtime) deleteElement(obj, key Value) (bool, *ThrowError) {
 // and the trap results were already taken when the list was built.
 func (rt *Runtime) forInStillEnumerable(obj, key Value) bool {
 	cur := obj
+	if !cur.IsObjectLike() {
+		w, e := rt.toObjectValue(cur)
+		if e != nil {
+			return false
+		}
+		cur = w
+	}
 	for depth := 0; depth < maxProtoChainDepth; depth++ {
 		o := rt.objPtr(cur)
 		if o == nil {
@@ -177,6 +201,13 @@ func (rt *Runtime) forInKeys(obj Value) (Value, *ThrowError) {
 	// reads each binding: enumerating one still in its temporal dead zone throws.
 	if e := rt.namespaceTDZAll(obj); e != nil {
 		return mkundef(), e
+	}
+	if !obj.IsObjectLike() {
+		w, e := rt.toObjectValue(obj)
+		if e != nil {
+			return mkundef(), e
+		}
+		obj = w
 	}
 	ao := rt.objPtr(arr)
 	seen := map[string]bool{}
@@ -366,6 +397,9 @@ func (rt *Runtime) ordinaryHasInstance(c, o Value) (bool, *ThrowError) {
 func (rt *Runtime) jsInstanceof(l, r Value) (bool, *ThrowError) {
 	// A Symbol.hasInstance method on the RHS overrides the ordinary check.
 	// getElement routes the lookup through a Proxy's [[Get]] trap (GetMethod).
+	//
+	// The right-hand side need not be callable for that: InstanceofOperator asks
+	// for an Object, and IsCallable only when there is no such method.
 	if rt.symHasInstance != 0 && r.IsObjectType() {
 		hi, e := rt.getElement(r, rt.symHasInstance)
 		if e != nil {
@@ -377,6 +411,9 @@ func (rt *Runtime) jsInstanceof(l, r Value) (bool, *ThrowError) {
 				return false, e
 			}
 			return rt.toBoolean(res), nil
+		}
+		if !hi.IsNullish() { // GetMethod: there is one, and it cannot be called
+			return false, rt.typeError("Symbol.hasInstance method is not callable")
 		}
 	}
 	if !rt.isCallable(r) {

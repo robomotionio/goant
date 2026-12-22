@@ -60,7 +60,7 @@ func (rt *Runtime) initMath() {
 	unary("asin", math.Asin)
 	unary("acos", math.Acos)
 	unary("atan", math.Atan)
-	unary("sinh", math.Sinh)
+	unary("sinh", jsSinh)
 	unary("cosh", math.Cosh)
 	unary("tanh", math.Tanh)
 	unary("asinh", math.Asinh)
@@ -352,4 +352,26 @@ func (rt *Runtime) nextRandom() float64 {
 	rt.randState = x
 	// 53-bit mantissa → [0,1)
 	return float64(x>>11) / float64(1<<53)
+}
+
+// jsSinh is fdlibm's sinh, by way of expm1. math.Sinh computes it from a
+// different series and is out by two units in the last place near zero.
+func jsSinh(x float64) float64 {
+	a := math.Abs(x)
+	switch {
+	case x != x || math.IsInf(x, 0) || a < 1.0/(1<<28):
+		return x
+	case a < 22:
+		t := math.Expm1(a)
+		if a < 1 {
+			t = 2*t - t*t/(t+1)
+		} else {
+			t += t / (t + 1)
+		}
+		return math.Copysign(t/2, x)
+	default:
+		// In two halves, so that the largest results do not overflow on the way.
+		w := math.Exp(a / 2)
+		return math.Copysign(w/2*w, x)
+	}
 }

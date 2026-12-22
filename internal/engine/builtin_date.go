@@ -84,20 +84,15 @@ func (rt *Runtime) initDateBuiltin() {
 		return mknum(-localOffsetMs(v.Number())/msPerMinute + 0), nil
 	})
 
-	// pick returns the i-th coerced component value (as an int) if it was
-	// supplied, otherwise the current field value cur.
-	pick := func(v []float64, i, cur int) int {
-		if i < len(v) {
-			return int(v[i])
-		}
-		return cur
-	}
+	// fields is a time value taken apart, in the numbers MakeDay and MakeTime put
+	// back together. Setters replace some of them and leave the rest.
+	type fields struct{ year, month, day, h, m, s, ms float64 }
 	// setter builds a Date.prototype component setter of the given .length. All of
 	// its supplied arguments (and the first even when absent → undefined) are
 	// ToNumber'd in order, exactly once, propagating an abrupt completion — before
 	// the date's validity is consulted. A non-finite component makes the result
 	// NaN; for setFullYear/setUTCFullYear an invalid Date is first reset to +0.
-	setter := func(name string, length int, nanToZero bool, loc *time.Location, apply func(t time.Time, v []float64, loc *time.Location) time.Time) {
+	setter := func(name string, length int, nanToZero, local bool, targets func(f *fields) []*float64) {
 		s := func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 			cur, e := rt.dateMs(this)
 			if e != nil {
@@ -138,57 +133,49 @@ func (rt *Runtime) initDateBuiltin() {
 				rt.setDateMs(this, math.NaN())
 				return mknum(math.NaN()), nil
 			}
-			// The components are read and rewritten in loc's wall clock, so a local
+			// The components are read and rewritten in the wall clock, so a local
 			// setter that crosses a DST boundary shifts the instant by the offset
-			// change, as it should.
-			newMs := timeClip(float64(apply(time.UnixMilli(int64(base)).In(loc), v, loc).UnixMilli()))
+			// change, as it should. In floating point throughout: a component may be
+			// far outside anything a time.Time could be built from and still come
+			// back into range, or be NaN, by the specified arithmetic.
+			t := msToTime(base)
+			if local {
+				t = msToLocal(base)
+			}
+			f := fields{float64(t.Year()), float64(t.Month()) - 1, float64(t.Day()),
+				float64(t.Hour()), float64(t.Minute()), float64(t.Second()), float64(t.Nanosecond() / 1e6)}
+			for i, p := range targets(&f) {
+				if i < len(v) {
+					*p = v[i]
+				}
+			}
+			newMs := makeDate(makeDay(f.year, f.month, f.day), makeTime(f.h, f.m, f.s, f.ms))
+			if local {
+				newMs = utcFromLocalMs(newMs)
+			}
+			newMs = timeClip(newMs)
 			rt.setDateMs(this, newMs)
 			return mknum(newMs), nil
 		}
 		rt.defMethod(proto, name, length, s)
 	}
-	setFullYear := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(pick(v, 0, t.Year()), time.Month(pick(v, 1, int(t.Month())-1)+1), pick(v, 2, t.Day()),
-			t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
+	for _, st := range []struct {
+		name      string
+		length    int
+		nanToZero bool
+		targets   func(f *fields) []*float64
+	}{
+		{"FullYear", 3, true, func(f *fields) []*float64 { return []*float64{&f.year, &f.month, &f.day} }},
+		{"Month", 2, false, func(f *fields) []*float64 { return []*float64{&f.month, &f.day} }},
+		{"Date", 1, false, func(f *fields) []*float64 { return []*float64{&f.day} }},
+		{"Hours", 4, false, func(f *fields) []*float64 { return []*float64{&f.h, &f.m, &f.s, &f.ms} }},
+		{"Minutes", 3, false, func(f *fields) []*float64 { return []*float64{&f.m, &f.s, &f.ms} }},
+		{"Seconds", 2, false, func(f *fields) []*float64 { return []*float64{&f.s, &f.ms} }},
+		{"Milliseconds", 1, false, func(f *fields) []*float64 { return []*float64{&f.ms} }},
+	} {
+		setter("set"+st.name, st.length, st.nanToZero, true, st.targets)
+		setter("setUTC"+st.name, st.length, st.nanToZero, false, st.targets)
 	}
-	setMonth := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), time.Month(pick(v, 0, int(t.Month())-1)+1), pick(v, 1, t.Day()),
-			t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
-	}
-	setDate := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), t.Month(), pick(v, 0, t.Day()), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), loc)
-	}
-	setHours := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), pick(v, 0, t.Hour()), pick(v, 1, t.Minute()),
-			pick(v, 2, t.Second()), pick(v, 3, t.Nanosecond()/1e6)*1e6, loc)
-	}
-	setMinutes := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), pick(v, 0, t.Minute()),
-			pick(v, 1, t.Second()), pick(v, 2, t.Nanosecond()/1e6)*1e6, loc)
-	}
-	setSeconds := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(),
-			pick(v, 0, t.Second()), pick(v, 1, t.Nanosecond()/1e6)*1e6, loc)
-	}
-	setMillis := func(t time.Time, v []float64, loc *time.Location) time.Time {
-		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), pick(v, 0, t.Nanosecond()/1e6)*1e6, loc)
-	}
-	local, utc := localLoc(), time.UTC
-	setter("setFullYear", 3, true, local, setFullYear)
-	setter("setMonth", 2, false, local, setMonth)
-	setter("setDate", 1, false, local, setDate)
-	setter("setHours", 4, false, local, setHours)
-	setter("setMinutes", 3, false, local, setMinutes)
-	setter("setSeconds", 2, false, local, setSeconds)
-	setter("setMilliseconds", 1, false, local, setMillis)
-	// The UTC setters run the same field arithmetic against UTC's wall clock.
-	setter("setUTCFullYear", 3, true, utc, setFullYear)
-	setter("setUTCMonth", 2, false, utc, setMonth)
-	setter("setUTCDate", 1, false, utc, setDate)
-	setter("setUTCHours", 4, false, utc, setHours)
-	setter("setUTCMinutes", 3, false, utc, setMinutes)
-	setter("setUTCSeconds", 2, false, utc, setSeconds)
-	setter("setUTCMilliseconds", 1, false, utc, setMillis)
 
 	// String conversions.
 	// Temporal.Instant is the type a Date is really a wrapper around, and this
@@ -457,9 +444,7 @@ func (rt *Runtime) initDateBuiltin() {
 		if e != nil {
 			return mkundef(), e
 		}
-		// TimeClip the parsed value: a time 1 ms outside ±8.64e15 is not a valid
-		// Date and parses to NaN (idempotent for an in-range value).
-		return mknum(timeClip(parseDate(string(b)))), nil
+		return mknum(parseDate(string(b))), nil
 	})
 	rt.defGlobal("Date", ctor)
 }
@@ -665,116 +650,4 @@ func dayOfFirstOfMonth(y, mn float64) float64 {
 	doy := math.Floor((153*mp + 2) / 5)
 	doe := yoe*365 + math.Floor(yoe/4) - math.Floor(yoe/100) + doy
 	return era*146097 + doe - 719468
-}
-
-// parseDate parses a date string (ISO 8601 + a few common formats).
-func parseDate(s string) float64 {
-	// Date.prototype.toString appends a parenthesized zone name that no Go layout
-	// covers, e.g. "... GMT+0000 (Coordinated Universal Time)"; drop the trailing
-	// "(...)" (and the space before it) so the GMT-offset layout matches.
-	if n := len(s); n > 0 && s[n-1] == ')' {
-		for i := n - 2; i >= 0; i-- {
-			if s[i] == '(' {
-				j := i
-				for j > 0 && s[j-1] == ' ' {
-					j--
-				}
-				s = s[:j]
-				break
-			}
-		}
-	}
-	// Order matters: the first layout that consumes the whole string wins, so the
-	// zero-padded ISO forms have to precede the lenient ones that would also
-	// match them but with the wrong zone rule.
-	//
-	// A missing zone offset means UTC for the ISO date-only forms and local time
-	// everywhere else. That split is not arbitrary: the spec fixes date-only
-	// forms at UTC and date-time forms at local time, and the non-ISO formats are
-	// implementation-defined, where V8 has always chosen local.
-	formats := []struct {
-		layout string
-		local  bool
-	}{
-		{"2006-01-02T15:04:05.000Z07:00", false},
-		{"2006-01-02T15:04:05Z07:00", false},
-		{"2006-01-02T15:04Z07:00", false},
-		{"2006-01-02T15:04:05", true},
-		{"2006-01-02T15:04", true},
-		{"2006-01-02", false},
-		// Date-only ISO forms may omit the day and the month: YYYY-MM and YYYY are
-		// complete Date Time Strings, interpreted as UTC.
-		{"2006-01", false},
-		{"2006", false},
-		// Everything below is outside the Date Time String Format, matched for
-		// compatibility with what V8 accepts.
-		{"2006-01-02 15:04:05", true},
-		{"2006-01-02 15:04", true},
-		{"2006/01/02 15:04:05", true},
-		{"2006/01/02", true},
-		{"2006.01.02", true},
-		{"2006-1-2", true},
-		{time.RFC1123, false},
-		{time.RFC1123Z, false},
-		{"Mon Jan 02 2006 15:04:05 GMT-0700", false},
-		{"Mon Jan 2 2006 15:04:05", true},
-		{"Mon Jan 2 2006", true},
-		{"Jan 2, 2006 15:04:05", true},
-		{"Jan 2, 2006", true},
-		{"Jan 02 2006", true},
-		{"Jan-2-2006", true},
-		{"January 2, 2006 15:04:05", true},
-		{"January 2, 2006", true},
-		{"2 Jan 2006 15:04:05", true},
-		{"2 Jan 2006", true},
-		{"2-Jan-2006", true},
-		{"2 January 2006", true},
-		{"1/2/2006 15:04:05", true},
-		{"1/2/2006", true},
-	}
-	// Extended-year ISO 8601 (±YYYYYY-MM-DD…): Go's time.Parse has no 6-digit
-	// signed-year layout, so pull the year off, parse the remainder with a
-	// placeholder year, and re-apply the real (possibly negative) year.
-	if len(s) >= 7 && (s[0] == '+' || s[0] == '-') && isSixDigits(s[1:7]) && (len(s) == 7 || s[7] == '-') {
-		yr, _ := strconv.Atoi(s[1:7])
-		if s[0] == '-' {
-			if yr == 0 {
-				return math.NaN() // "-000000" (minus-zero extended year) is invalid
-			}
-			yr = -yr
-		}
-		for _, f := range formats {
-			if t, err := time.Parse(f.layout, "2000"+s[7:]); err == nil {
-				u := time.Date(yr, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
-				return float64(u.UTC().UnixMilli())
-			}
-		}
-		return math.NaN()
-	}
-	for _, f := range formats {
-		t, err := time.Parse(f.layout, s)
-		if err != nil {
-			continue
-		}
-		if f.local {
-			// time.Parse hands back UTC for a layout carrying no zone, so the wall
-			// clock it read has to be re-seated in the host zone.
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), localLoc())
-		}
-		return float64(t.UTC().UnixMilli())
-	}
-	return math.NaN()
-}
-
-// isSixDigits reports whether s is exactly six ASCII digits.
-func isSixDigits(s string) bool {
-	if len(s) != 6 {
-		return false
-	}
-	for i := 0; i < 6; i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
 }

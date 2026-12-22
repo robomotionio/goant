@@ -260,32 +260,11 @@ func (r *Regexp) ExecASCII(s string, start int) (m *Match, handled bool) {
 			groups[i] = Group{Index: a + base, Length: b - a, Value: sub[a:b]}
 		}
 		m = &Match{Index: loc[0] + base, Groups: groups}
-		r.dropStaleCaptures(m)
 	}
 	if VerifyFast {
 		r.verifyFast(s, start, m)
 	}
 	return m, true
-}
-
-// dropStaleCaptures clears a capture that a later iteration of a quantified
-// enclosing group should have reset. Neither matcher does that on its own — both
-// keep the earlier capture — and ECMAScript reads it as undefined. See
-// quantifiedParents.
-func (r *Regexp) dropStaleCaptures(out *Match) {
-	for g := 1; g < len(out.Groups) && g < len(r.quantParent); g++ {
-		p := r.quantParent[g]
-		if p == 0 || p >= len(out.Groups) {
-			continue
-		}
-		child, parent := out.Groups[g], out.Groups[p]
-		if child.Index < 0 || parent.Index < 0 {
-			continue
-		}
-		if child.Index < parent.Index || child.Index+child.Length > parent.Index+parent.Length {
-			out.Groups[g] = Group{Index: -1, Name: child.Name}
-		}
-	}
 }
 
 // verifyFast runs the same match through regexp2 and panics if the two engines
@@ -365,32 +344,44 @@ func foldsIntoASCII(lo, hi rune) bool {
 	return lo <= 0x17F && hi >= 0x17F || lo <= 0x212A && hi >= 0x212A
 }
 
+// captures says what a piece of the pattern does with capture groups, for the
+// sake of a quantifier that may be applied to it.
+type captures uint8
+
+const (
+	capNone      captures = iota
+	capAlways             // every path through it sets every group in it
+	capSometimes          // some path leaves one unset
+)
+
 // disjunction is `Alternative ('|' Alternative)*`. It reports whether the whole
-// thing can match the empty string and whether it contains a capture group;
+// thing can match the empty string and what it does with capture groups;
 // quantifier below is the only caller that needs to know, and it needs both.
-func (c *re2conv) disjunction() (nullable, capt bool) {
+func (c *re2conv) disjunction() (nullable bool, capt captures) {
 	nullable, capt = c.alternative()
 	for !c.bad && c.at(0) == '|' {
 		c.i++
 		c.out.WriteByte('|')
 		n, g := c.alternative()
 		nullable = nullable || n
-		capt = capt || g
+		if capt != capNone || g != capNone {
+			capt = capSometimes // the alternative not taken
+		}
 	}
 	return nullable, capt
 }
 
-func (c *re2conv) alternative() (nullable, capt bool) {
+func (c *re2conv) alternative() (nullable bool, capt captures) {
 	nullable = true
 	for !c.bad && !c.eof() && c.at(0) != '|' && c.at(0) != ')' {
 		n, g := c.term()
 		nullable = nullable && n
-		capt = capt || g
+		capt = max(capt, g)
 	}
 	return nullable, capt
 }
 
-func (c *re2conv) term() (nullable, capt bool) {
+func (c *re2conv) term() (nullable bool, capt captures) {
 	switch c.at(0) {
 	case '^':
 		c.i++
@@ -401,13 +392,13 @@ func (c *re2conv) term() (nullable, capt bool) {
 			c.out.WriteByte('^')
 		}
 		c.rejectQuantifier()
-		return true, false
+		return true, capNone
 	case '$':
 		// `$` looks right, not left, so it does not disqualify a suffix search.
 		c.i++
 		c.out.WriteByte('$')
 		c.rejectQuantifier()
-		return true, false
+		return true, capNone
 	case '\\':
 		if b := c.at(1); b == 'b' || b == 'B' {
 			c.i += 2
@@ -415,12 +406,12 @@ func (c *re2conv) term() (nullable, capt bool) {
 			c.out.WriteByte(b)
 			c.word = true
 			c.rejectQuantifier()
-			return true, false
+			return true, capNone
 		}
 	}
 	n, g := c.atom()
 	if c.bad {
-		return false, false
+		return false, capNone
 	}
 	return c.quantifier(n, g)
 }
@@ -437,7 +428,7 @@ func (c *re2conv) rejectQuantifier() {
 
 // quantifier applies a trailing quantifier, if there is one, to an atom already
 // emitted.
-func (c *re2conv) quantifier(nullable, capt bool) (bool, bool) {
+func (c *re2conv) quantifier(nullable bool, capt captures) (bool, captures) {
 	text, min, max, ok := quantAt(c.src, c.i)
 	if !ok {
 		return nullable, capt
@@ -445,7 +436,7 @@ func (c *re2conv) quantifier(nullable, capt bool) (bool, bool) {
 	// Go's parser has a repeat-count ceiling ECMAScript does not.
 	if min > re2MaxRepeat || max > re2MaxRepeat {
 		c.bad = true
-		return false, false
+		return false, capNone
 	}
 	// An ECMAScript iteration that consumed nothing is thrown away and the
 	// captures inside it are reset with it (22.2.2.3.1, RepeatMatcher step 4);
@@ -453,9 +444,20 @@ func (c *re2conv) quantifier(nullable, capt bool) (bool, bool) {
 	// 1 empty there and undefined here. The two can only disagree when the body
 	// both matches empty and has something to capture, which is exactly what is
 	// refused.
-	if nullable && capt {
+	if nullable && capt != capNone {
 		c.bad = true
-		return false, false
+		return false, capNone
+	}
+	// The same step resets the captures at the START of every iteration, and RE2
+	// has no such thing: /(?:(a)|b)*/ on "ab" leaves group 1 "a" there and
+	// undefined here. It only shows when an iteration after the first can
+	// complete without setting a group.
+	if capt == capSometimes && (max < 0 || max > 1) {
+		c.bad = true
+		return false, capNone
+	}
+	if capt != capNone && min == 0 {
+		capt = capSometimes
 	}
 	c.i += len(text)
 	c.out.WriteString(text)
@@ -527,7 +529,7 @@ func clampCountTo30(v int) int {
 // over it is not an error in ECMAScript, just one regexp2 has to run.
 const re2MaxRepeat = 1000
 
-func (c *re2conv) atom() (nullable, capt bool) {
+func (c *re2conv) atom() (nullable bool, capt captures) {
 	switch b := c.at(0); b {
 	case '.':
 		c.i++
@@ -536,59 +538,62 @@ func (c *re2conv) atom() (nullable, capt bool) {
 		} else {
 			c.out.WriteString(jsDot)
 		}
-		return false, false
+		return false, capNone
 	case '(':
 		return c.group()
 	case '[':
 		c.class()
-		return false, false
+		return false, capNone
 	case '\\':
 		c.escape(false)
-		return false, false
+		return false, capNone
 	case '*', '+', '?', ')', '|':
 		c.bad = true // nothing to quantify / not an atom
-		return false, false
+		return false, capNone
 	case '{':
 		// A `{` that begins a quantifier here has no atom in front of it, which
 		// is an error; one that does not is an Annex B literal brace.
 		if _, _, _, ok := quantAt(c.src, c.i); ok {
 			c.bad = true
-			return false, false
+			return false, capNone
 		}
 		c.i++
 		c.lit('{')
-		return false, false
+		return false, capNone
 	default:
 		c.i++
 		c.lit(rune(b))
-		return false, false
+		return false, capNone
 	}
 }
 
-func (c *re2conv) group() (nullable, capt bool) {
+func (c *re2conv) group() (nullable bool, capt captures) {
 	if c.at(1) == '?' {
 		// Lookahead, lookbehind, named groups and inline modifier groups all
 		// start this way and none of them are translated.
 		if c.at(2) != ':' {
 			c.bad = true
-			return false, false
+			return false, capNone
 		}
 		c.i += 3
 		c.out.WriteString("(?:")
 	} else {
 		c.i++
 		c.groups++
-		capt = true
+		capt = capAlways
 		c.out.WriteByte('(')
 	}
 	n, g := c.disjunction()
 	if c.bad || c.at(0) != ')' {
 		c.bad = true
-		return false, false
+		return false, capNone
 	}
 	c.i++
 	c.out.WriteByte(')')
-	return n, capt || g
+	if g != capNone {
+		capt = g
+	}
+	return n, capt
 }
 
 // escape consumes one backslash escape and emits it. It returns the character

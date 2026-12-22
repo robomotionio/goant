@@ -1,5 +1,7 @@
 package engine
 
+import "math"
+
 // Object/array literal and member-access compilation (ant compiler.c
 // compile_object / compile_array / compile_member / compile_call). Method calls
 // route the receiver as `this`. Accessor properties, spread, and computed
@@ -109,7 +111,9 @@ func (c *compiler) compileObject(n *Node) {
 }
 
 func (c *compiler) compileArray(n *Node) {
-	if hasSpread(n.Args) {
+	// OpArray counts its elements in 16 bits, so a longer literal is built the
+	// way one with a spread in it is.
+	if hasSpread(n.Args) || len(n.Args) > math.MaxUint16 {
 		c.buildSpreadArray(n.Args)
 		return
 	}
@@ -126,7 +130,7 @@ func (c *compiler) compileArray(n *Node) {
 
 // compileMember compiles a member read (obj.name or obj[expr]).
 func (c *compiler) compileMember(n *Node) {
-	if n.Left != nil && n.Left.Kind == NIdent && n.Left.Str == "super" {
+	if isSuperMember(n) {
 		c.compileSuperMember(n)
 		return
 	}
@@ -140,59 +144,19 @@ func (c *compiler) compileMember(n *Node) {
 }
 
 // compileSuperMember compiles a super-property read `super.x` / `super[expr]`:
-// the lookup starts at the home object's prototype (*superproto*) but the
-// accessor receiver is the current `this`.
+// the lookup starts at the home object's prototype but the accessor receiver is
+// the current `this`.
 func (c *compiler) compileSuperMember(n *Node) {
-	switch {
-	case c.hasClassSuper():
-		// Class element: the receiver is the captured *this*, the base is the
-		// class's home binding (*superproto* / *superctor*).
-		if !c.resolveClassBinding("*this*") {
-			c.emit(OpUndef)
-		}
-		c.resolveClassBinding(c.superHomeBinding())
-	case c.methodForInheritedSuper() != nil:
-		// Object-literal method: the receiver is the dynamic `this`, the base is
-		// the method's [[HomeObject]].[[Prototype]] (read at runtime via the
-		// method's closure). Flag the method so it receives a home object.
-		c.markInheritedSuper()
-		c.emit(OpThis)
-		c.emit(OpGetSuper)
-	case c.borrowedSuperCompiler() != nil:
-		// Direct eval nested in a method/constructor: the eval frame borrows the
-		// enclosing method's [[HomeObject]] (evalCl.home), so OpGetSuper reads it
-		// and the receiver is the borrowed `this`.
-		ec := c.borrowedSuperCompiler()
-		for e := c; e != nil && e != ec; e = e.enclosing {
-			e.fn.capturesHome = true
-		}
-		c.emitSuperThis()
-		c.emit(OpGetSuper)
-	default:
-		c.syntaxErrorf("'super' keyword unexpected here")
-		return
+	if c.emitSuperRef(n) {
+		c.emit(OpGetSuperVal)
 	}
-	if n.Flags&1 != 0 { // computed
-		c.compileExpr(n.Right)
-	} else {
-		c.emitConst(c.rt.internString(n.Right.Str))
-	}
-	c.emit(OpGetSuperVal)
 }
 
 // compileSuperMemberAssign compiles `super.x = v` / `super[k] = v`: it emits
 // [receiver(this), base, key, val] and performs base.[[Set]](key, val, this).
 func (c *compiler) compileSuperMemberAssign(n *Node) {
-	member := n.Left
-	c.emitSuperThis() // receiver
-	if !c.emitSuperBase() {
-		c.syntaxErrorf("'super' keyword unexpected here")
+	if !c.emitSuperRef(n.Left) {
 		return
-	}
-	if member.Flags&1 != 0 { // computed key
-		c.compileExpr(member.Right)
-	} else {
-		c.emitConst(c.rt.internString(member.Right.Str))
 	}
 	c.compileExpr(n.Right) // value
 	c.emit(OpPutSuperVal)  // [receiver, base, key, val] -> val
@@ -205,31 +169,9 @@ func (c *compiler) compileSuperMemberAssign(n *Node) {
 // getter/setter and a key's ToPropertyKey each run exactly once.
 func (c *compiler) compileSuperMemberCompound(n *Node) {
 	member := n.Left
-	computed := member.Flags&1 != 0
-	recvSlot := c.tempLocal()
-	c.emitSuperThis()
-	c.emitOpU16(OpPutLocal, uint16(recvSlot))
-	baseSlot := c.tempLocal()
-	if !c.emitSuperBase() {
-		c.syntaxErrorf("'super' keyword unexpected here")
+	pushRef, ok := c.superRefSlots(member, member.Flags&1 != 0)
+	if !ok {
 		return
-	}
-	c.emitOpU16(OpPutLocal, uint16(baseSlot))
-	keySlot := -1
-	if computed {
-		keySlot = c.tempLocal()
-		c.compileExpr(member.Right)
-		c.emit(OpToPropkey) // ToPropertyKey once, reused by read and write
-		c.emitOpU16(OpPutLocal, uint16(keySlot))
-	}
-	pushRef := func() { // [receiver, base, key]
-		c.emitOpU16(OpGetLocal, uint16(recvSlot))
-		c.emitOpU16(OpGetLocal, uint16(baseSlot))
-		if computed {
-			c.emitOpU16(OpGetLocal, uint16(keySlot))
-		} else {
-			c.emitConst(c.rt.internString(member.Right.Str))
-		}
 	}
 	if jmpOp, isLogical := logicalAssignJmp(n.Op); isLogical {
 		pushRef()
@@ -246,8 +188,8 @@ func (c *compiler) compileSuperMemberCompound(n *Node) {
 		c.patchJump(skip)
 		return
 	}
-	op, ok := compoundOpcode(n.Op)
-	if !ok {
+	op, known := compoundOpcode(n.Op)
+	if !known {
 		c.errorf("unsupported compound super assignment %v (slice)", n.Op)
 		return
 	}
@@ -302,7 +244,7 @@ func (c *compiler) compileMemberAssign(n *Node) {
 	computed := member.Flags&1 != 0
 
 	// `super.x = v` / `super[k] = v` (plain assignment): a Super Reference write.
-	if member.Left != nil && member.Left.Kind == NIdent && member.Left.Str == "super" {
+	if isSuperMember(member) {
 		if n.Op == TokAssign {
 			c.compileSuperMemberAssign(n)
 		} else {
@@ -401,36 +343,14 @@ func (c *compiler) compileMemberAssign(n *Node) {
 // is the new value (prefix) or the numeric old value (postfix).
 func (c *compiler) compileSuperMemberUpdate(n *Node) {
 	member := n.Right
-	computed := member.Flags&1 != 0
 	prefix := n.Flags == 1
 	incOp := OpInc
 	if n.Op == TokPostDec {
 		incOp = OpDec
 	}
-	recvSlot := c.tempLocal()
-	c.emitSuperThis()
-	c.emitOpU16(OpPutLocal, uint16(recvSlot))
-	baseSlot := c.tempLocal()
-	if !c.emitSuperBase() {
-		c.syntaxErrorf("'super' keyword unexpected here")
+	pushRef, ok := c.superRefSlots(member, member.Flags&1 != 0)
+	if !ok {
 		return
-	}
-	c.emitOpU16(OpPutLocal, uint16(baseSlot))
-	keySlot := -1
-	if computed {
-		keySlot = c.tempLocal()
-		c.compileExpr(member.Right)
-		c.emit(OpToPropkey)
-		c.emitOpU16(OpPutLocal, uint16(keySlot))
-	}
-	pushRef := func() {
-		c.emitOpU16(OpGetLocal, uint16(recvSlot))
-		c.emitOpU16(OpGetLocal, uint16(baseSlot))
-		if computed {
-			c.emitOpU16(OpGetLocal, uint16(keySlot))
-		} else {
-			c.emitConst(c.rt.internString(member.Right.Str))
-		}
 	}
 	oldSlot := c.tempLocal()
 	pushRef()
@@ -456,7 +376,7 @@ func (c *compiler) compileSuperMemberUpdate(n *Node) {
 // compileMemberUpdate compiles obj.x++/--/++obj.x on a member target.
 func (c *compiler) compileMemberUpdate(n *Node) {
 	member := n.Right
-	if member.Left != nil && member.Left.Kind == NIdent && member.Left.Str == "super" {
+	if isSuperMember(member) {
 		c.compileSuperMemberUpdate(n)
 		return
 	}
@@ -526,7 +446,7 @@ func propKeyName(key *Node) (string, bool) {
 	return "", false
 }
 
-// methodForInheritedSuper returns the compiler of the object-literal method a
+// methodForInheritedSuper returns the compiler of the method (or class element) a
 // `super` reference here belongs to, looking through any arrow functions in
 // between: an arrow has no [[HomeObject]] of its own and inherits super from the
 // context it was defined in. A non-arrow function that is not a method breaks
@@ -539,10 +459,6 @@ func (c *compiler) methodForInheritedSuper() *compiler {
 		if e.fn.isArrow {
 			continue
 		}
-		// A class constructor or element counts too: `super` written in its own
-		// source takes the class-binding path (checked first in compileSuperMember),
-		// but an arrow inside it still needs the home object for eval code that
-		// borrows it.
 		if e.fn.isMethod || e.fn.isClassCtor || e.fn.isClassElement {
 			return e
 		}

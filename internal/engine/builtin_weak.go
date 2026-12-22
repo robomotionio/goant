@@ -65,11 +65,11 @@ type finCell struct {
 }
 
 // finRegistryOf returns the receiver's registry object if it is branded as a
-// FinalizationRegistry (present in rt.finRegistries), else a TypeError.
+// FinalizationRegistry (present in rt.agent.finRegistries), else a TypeError.
 func (rt *Runtime) finRegistryOf(this Value) (*object, *ThrowError) {
 	o := rt.objPtr(this)
 	if o != nil {
-		if _, ok := rt.finRegistries[o]; ok {
+		if _, ok := rt.agent.finRegistries[o]; ok {
 			return o, nil
 		}
 	}
@@ -101,7 +101,7 @@ func (rt *Runtime) initFinalizationRegistryBuiltin() {
 			}
 			cell.token, cell.hasToken = token, true
 		}
-		rt.finRegistries[o] = append(rt.finRegistries[o], cell)
+		rt.agent.finRegistries[o] = append(rt.agent.finRegistries[o], cell)
 		return mkundef(), nil
 	})
 	rt.defMethod(po, "unregister", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
@@ -113,7 +113,7 @@ func (rt *Runtime) initFinalizationRegistryBuiltin() {
 		if !rt.canBeHeldWeakly(token) {
 			return mkundef(), rt.typeError("FinalizationRegistry.unregister: unregisterToken cannot be held weakly")
 		}
-		cells := rt.finRegistries[o]
+		cells := rt.agent.finRegistries[o]
 		kept := cells[:0]
 		removed := false
 		for _, c := range cells {
@@ -123,7 +123,7 @@ func (rt *Runtime) initFinalizationRegistryBuiltin() {
 			}
 			kept = append(kept, c)
 		}
-		rt.finRegistries[o] = kept
+		rt.agent.finRegistries[o] = kept
 		return mkbool(removed), nil
 	})
 	ctor := rt.newNativeFunc("FinalizationRegistry", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
@@ -140,10 +140,10 @@ func (rt *Runtime) initFinalizationRegistryBuiltin() {
 			return mkundef(), e
 		}
 		o.proto = pr
-		if rt.finRegistries == nil {
-			rt.finRegistries = map[*object][]finCell{}
+		if rt.agent.finRegistries == nil {
+			rt.agent.finRegistries = map[*object][]finCell{}
 		}
-		rt.finRegistries[o] = nil // brand: a registry with an empty [[Cells]]
+		rt.agent.finRegistries[o] = nil // brand: a registry with an empty [[Cells]]
 		return this, nil
 	})
 	rt.objPtr(ctor).defineOwn("prototype", proto, 0)

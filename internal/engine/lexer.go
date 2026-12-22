@@ -65,6 +65,7 @@ var singleCharTok = func() [128]Token {
 	t[':'] = TokColon
 	t['~'] = TokTilda
 	t['#'] = TokHash
+	t['@'] = TokAt
 	return t
 }()
 
@@ -1377,6 +1378,15 @@ func (l *lexer) next() Token {
 	}
 	l.st.prevEnd = l.st.toff + l.st.tlen // end of the token being left behind
 	return l.nextRaw()
+}
+
+// rescan forgets a token that was looked at and not consumed, so that the next
+// next() reads it again under whatever mode the lexer is in by then.
+func (l *lexer) rescan() {
+	if !l.st.consumed {
+		l.st.pos = l.st.prevEnd
+		l.st.consumed = true
+	}
 }
 
 // consume marks the current token consumed so the next next() advances.
