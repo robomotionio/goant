@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// decoratorLog runs src, which records what happens with log(…), and returns the
+// scriptLog runs src, which records what happens with log(…), and returns the
 // record.
-func decoratorLog(t *testing.T, src string) string {
+func scriptLog(t *testing.T, src string) string {
 	t.Helper()
 	rt := New()
 	v, e := rt.evalInGlobalScope("var out = []; function log(...a) { out.push(a.join(' ')) }\n"+src+"\nout.join('|')", false)
@@ -104,7 +104,7 @@ func TestDecorators(t *testing.T) {
 			"11 12 1|11 12"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := decoratorLog(t, tc.src); got != tc.want {
+			if got := scriptLog(t, tc.src); got != tc.want {
 				t.Errorf("\n got %s\nwant %s", got, tc.want)
 			}
 		})

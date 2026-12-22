@@ -142,6 +142,11 @@ func resolveCalendarMonth(id string, cal calendar, year int, f calFieldSet, over
 	return m, nil
 }
 
+// calendarYearLimit is past the last year of the representable range in every
+// calendar: ISO years stop at 275760, and the shorter Islamic year has reached
+// about 283600 by then.
+const calendarYearLimit = 300000
+
 // calendarDateFromFields is CalendarDateFromFields: a whole date out of the
 // fields a caller gave, under the overflow rule they asked for.
 func calendarDateFromFields(id string, f calFieldSet, overflow string) (isoDateRec, error) {
@@ -152,6 +157,13 @@ func calendarDateFromFields(id string, f calFieldSet, overflow string) (isoDateR
 	year, err := resolveCalendarYear(id, cal, f)
 	if err != nil {
 		return isoDateRec{}, err
+	}
+	// No calendar counts years far from the ISO count, so this one is outside the
+	// representable range whatever its months are -- and working those out, for a
+	// calendar that goes by the moon, is long work that gets longer with the year.
+	if id != "iso8601" && (year > calendarYearLimit || year < -calendarYearLimit) &&
+		(f.got(fMonth) || f.got(fMonthCode)) {
+		return isoDateRec{year, 1, 1}, errCalendarRange
 	}
 	month, err := resolveCalendarMonth(id, cal, year, f, overflow)
 	if err != nil {
