@@ -751,10 +751,62 @@ func (c *compiler) compileSuperCall(n *Node) {
 		c.emitOpU16(OpSetUpval, uint16(thisUpval))
 	}
 	// A derived class initializes its instance fields immediately after super()
-	// binds `this` (InitializeInstanceElements). classFields is set only on the
-	// constructor's own compiler, so a super() call nested in an arrow is a no-op
-	// here (a rare case left for later).
-	c.emitInstanceFieldInit()
+	// binds `this` (InitializeInstanceElements). That is compiled in place in the
+	// constructor, unless the call can also be made from an arrow in it or from
+	// eval code: then all of them share a function (see ctorHidesSuperCall).
+	if c.fn.isClassCtor && c.classFields != nil {
+		c.emitInstanceFieldInit()
+		return
+	}
+	if c.fn.isClassCtor && !c.sharedFieldInit {
+		return // no fields
+	}
+	c.emitScoped("*this*")
+	c.emitScoped(fieldInitName) // [this, init]
+	c.emit(OpDup)
+	call := c.emitJump(OpJmpNotNullish)
+	c.emit(OpPop)
+	c.emit(OpPop)
+	done := c.emitJump(OpJmp)
+	c.patchJump(call)
+	c.emit(OpCallMethod)
+	c.emitU16(0)
+	c.emit(OpPop)
+	c.patchJump(done)
+}
+
+// fieldInitName is the class-scope local with the function that initializes a
+// derived class's instance elements, undefined for one that does it in place.
+const fieldInitName = "*fieldinit*"
+
+// ctorHidesSuperCall reports whether a derived constructor can call super() other
+// than in its own code: from an arrow function, or from a direct eval.
+func ctorHidesSuperCall(n *Node, inArrow bool) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Kind {
+	case NCall:
+		if l := n.Left; l != nil && l.Kind == NIdent && (l.Str == "eval" || inArrow && l.Str == "super") {
+			return true
+		}
+	case NFunc:
+		if n.Flags&fnArrow == 0 {
+			return false
+		}
+		inArrow = true
+	}
+	for _, k := range []*Node{n.Left, n.Right, n.Cond, n.Body, n.Init, n.Update, n.CatchParam, n.CatchBody, n.FinallyBody} {
+		if ctorHidesSuperCall(k, inArrow) {
+			return true
+		}
+	}
+	for _, k := range n.Args {
+		if ctorHidesSuperCall(k, inArrow) {
+			return true
+		}
+	}
+	return false
 }
 
 // compileSuperMethodCall compiles `super.method(...)`: the method is looked up
@@ -1284,6 +1336,22 @@ func (c *compiler) compileClass(n *Node) {
 	}
 	c.pendingFieldDecor, c.pendingAccessorKeys = fieldDecor, accessorKeys
 
+	// A derived constructor that can call super() from somewhere other than its own
+	// code hands its fields to a function they can all reach.
+	fieldInitSlot, sharedInit := -1, false
+	if n.Left != nil {
+		fieldInitSlot = c.addLocal(fieldInitName, false)
+		if len(instanceFields) > 0 {
+			for _, k := range append([]*Node{ctorFn.Body}, ctorFn.Args...) {
+				sharedInit = sharedInit || ctorHidesSuperCall(k, false)
+			}
+		}
+		if sharedInit {
+			c.pendingClassFields, c.pendingFieldKeys, c.pendingFieldDecor, c.pendingAccessorKeys = nil, nil, nil, nil
+			c.pendingSharedInit = true
+		}
+	}
+
 	c.compileFunc(ctorFn) // [ctor]
 	c.emitOpU16(OpPutLocal, uint16(ctorSlot))
 	if classCtorSlot >= 0 {
@@ -1316,6 +1384,17 @@ func (c *compiler) compileClass(n *Node) {
 	c.emitOpU16(OpGetLocal, uint16(ctorSlot))
 	c.emitFieldOp(OpGetField, "prototype")
 	c.emitOpU16(OpPutLocal, uint16(protoSlot))
+
+	if sharedInit {
+		c.pendingClassFields, c.pendingFieldKeys = instanceFields, computedFieldKeys
+		c.pendingFieldDecor, c.pendingAccessorKeys = fieldDecor, accessorKeys
+		c.pendingFieldInitFn = true
+		c.emitOpU16(OpGetLocal, uint16(protoSlot))
+		c.compileFunc(&Node{Kind: NFunc, Flags: fnMethod | fnClassBody, Body: &Node{Kind: NBlock}})
+		c.emit(OpSetHomeObj)
+		c.emitOpU16(OpPutLocal, uint16(fieldInitSlot))
+		c.emit(OpPop)
+	}
 
 	// The constructor gets a [[HomeObject]] too, like every other method. Its own
 	// `super.x` and that of an instance field initializer, which runs inside the

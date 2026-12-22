@@ -635,6 +635,8 @@ func (c *compiler) compileFunc(n *Node) {
 	child.fieldKeys = c.pendingFieldKeys
 	child.fieldDecor, child.accessorKeys = c.pendingFieldDecor, c.pendingAccessorKeys
 	c.pendingFieldDecor, c.pendingAccessorKeys = nil, nil
+	child.sharedFieldInit, child.fieldInitFn = c.pendingSharedInit, c.pendingFieldInitFn
+	c.pendingSharedInit, c.pendingFieldInitFn = false, false
 	child.fn.isDerivedCtor = child.classDerived && child.fn.isClassCtor
 	c.pendingClassFields = nil
 	c.pendingClassDerived = false
@@ -897,7 +899,7 @@ func (c *compiler) compileFunctionBody(n *Node) {
 	// A base class constructor initializes its instance fields on `this` as part of
 	// [[Construct]], before any of its own code runs — the parameter list included.
 	// (A derived ctor does it after super() instead — see compileSuperCall.)
-	if c.fn.isClassCtor && !c.classDerived {
+	if c.fn.isClassCtor && !c.classDerived || c.fieldInitFn {
 		c.emitInstanceFieldInit()
 	}
 

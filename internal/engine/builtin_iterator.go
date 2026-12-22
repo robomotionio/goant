@@ -1011,8 +1011,8 @@ func (rt *Runtime) initIteratorHelpers() {
 	// Iterator.from returns for a foreign iterator (chains to %Iterator.prototype%).
 	// Its next and return are shared too, and find the [[Iterated]] record in the
 	// receiver's slots.
-	wrapProto := rt.newObject(rt.iteratorProto)
-	wpo := rt.objPtr(wrapProto)
+	rt.iterWrapProto = rt.newObject(rt.iteratorProto)
+	wpo := rt.objPtr(rt.iterWrapProto)
 	iterated := func(rt *Runtime, this Value) (iter, next Value, e *ThrowError) {
 		if o := rt.objPtr(this); o != nil {
 			if it := o.getSlot(slotIterated); it.IsObjectLike() {
@@ -1091,7 +1091,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 		// Otherwise wrap it so the Iterator helpers apply: next() forwards to the
 		// next method just read, return() to whatever the iterator's is by then.
-		w := rt.newObject(wrapProto)
+		w := rt.newObject(rt.iterWrapProto)
 		wo := rt.objPtr(w)
 		wo.setSlot(slotIterated, iterator)
 		wo.setSlot(slotIteratedNext, nextMethod)

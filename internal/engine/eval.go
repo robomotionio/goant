@@ -307,8 +307,8 @@ func (c *compiler) captureEvalScope() *evalScope {
 	// eval code alike, and a derived constructor's `this` is not even settled yet:
 	// super() may be what this eval is for. So they are borrowed as bindings when
 	// they are bindings here, rather than handed over as values.
-	for _, name := range []string{"*this*", "*newtarget*", "*classctor*"} {
-		if name == "*classctor*" && !sc.superCallAllowed {
+	for _, name := range []string{"*this*", "*newtarget*", "*classctor*", fieldInitName} {
+		if (name == "*classctor*" || name == fieldInitName) && !sc.superCallAllowed {
 			continue
 		}
 		if slot := c.resolveLocal(name); slot >= 0 {

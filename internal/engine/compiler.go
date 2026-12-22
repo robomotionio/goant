@@ -157,6 +157,11 @@ type compiler struct {
 	accessorKeys        map[*Node]string
 	pendingAccessorKeys map[*Node]string
 
+	// sharedFieldInit marks a derived constructor whose fields are initialized by
+	// a function instead of in place, and fieldInitFn that function.
+	sharedFieldInit, pendingSharedInit bool
+	fieldInitFn, pendingFieldInitFn    bool
+
 	// classPrivateEnvs is a stack of private-name sets (each including the leading
 	// '#') for the class bodies currently being compiled by this compiler — a
 	// stack because a nested class expression is compiled on the same compiler as

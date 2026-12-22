@@ -12,6 +12,16 @@ func TestScopingAndCompletions(t *testing.T) {
 			const a = new A('p'); log(a.f(), a.g, a.h);
 			class B extends A { k = y; constructor(y) { (() => super(y))() } } log(new B('q').k)`,
 			"outer outer p|outer"},
+		{"fields are initialized wherever super() is called", `
+			class A {}
+			const show = C => { const c = new C(); log(c.k, c.p()) };
+			show(class extends A { k = 1; #p = 2; p() { return this.#p } constructor() { (() => super())() } });
+			show(class extends A { k = 1; #p = 2; p() { return this.#p } constructor() { eval('super()') } });
+			show(class extends A { k = 1; #p = 2; p() { return this.#p } constructor() { eval('(() => super())()') } });
+			show(class extends A { k = 1; #p = 2; p() { return this.#p } constructor(a) { if (a) (() => super())(); else super() } });
+			class O extends A { k = 3; constructor() { super(); class I extends A { constructor() { (() => super())() } } this.i = Object.keys(new I()).length } }
+			log(new O().i)`,
+			"1 2|1 2|1 2|1 2|0"},
 		{"a binding inside with is nearer than the object", `
 			with ({ a: 1, b: 2 }) { let a = 3; log(a, b); (() => log(a, b))() }
 			with ({ v: 1 }) (function () { var v = 2; (() => log(v))() })()`,

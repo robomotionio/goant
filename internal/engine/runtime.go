@@ -134,6 +134,7 @@ type Runtime struct {
 	promiseCtor           Value // the %Promise% constructor (species fast-path check)
 	genProto              Value // %GeneratorPrototype%
 	iteratorProto         Value // %IteratorPrototype%
+	iterWrapProto         Value // %WrapForValidIteratorPrototype% (Iterator.from results)
 	iterHelperProto       Value // %IteratorHelperPrototype% (map/filter/… results)
 	asyncIteratorProto    Value // %AsyncIteratorPrototype%
 	asyncGenProto         Value // %AsyncGeneratorPrototype%
