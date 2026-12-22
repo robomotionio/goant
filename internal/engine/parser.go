@@ -2502,6 +2502,8 @@ func (p *parser) parseFunc() *Node {
 		p.strictCheckBindingIdent(fn.Str)
 		p.consume()
 	}
+	savedNT := p.newTargetOK
+	p.newTargetOK = true // a non-arrow function has a new.target, its parameters included
 	p.expect(TokLParen)
 	// A generator's FormalParameters are [+Yield] and an async function's are
 	// [+Await]: `yield`/`await` are forbidden as a parameter binding there (and a
@@ -2553,8 +2555,6 @@ func (p *parser) parseFunc() *Node {
 	p.inAsync = isAsync         // the body establishes the await context
 	p.inGenerator = isGenerator // and the yield context
 	p.funcDepth++               // return is legal inside the body
-	savedNT := p.newTargetOK
-	p.newTargetOK = true // a non-arrow function body has a meaningful new.target
 	fn.Body = p.parseBlock(true)
 	p.newTargetOK = savedNT
 	p.funcDepth--

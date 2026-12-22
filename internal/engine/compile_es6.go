@@ -35,19 +35,12 @@ func (c *compiler) destructureTarget(pattern *Node, kind VarKind) {
 		c.emitOpU16(OpPutLocal, uint16(src))
 		c.destructureObject(pattern, src, kind)
 	case NMember:
-		// Assignment to a member reference (e.g. [obj.x] = …); value on top.
-		computed := pattern.Flags&1 != 0
+		// Assignment to a member reference (e.g. for (obj.x of …)); value on top.
 		vSlot := c.tempLocal()
 		c.emitOpU16(OpPutLocal, uint16(vSlot))
-		c.compileExpr(pattern.Left)
-		if computed {
-			c.compileExpr(pattern.Right)
-			c.emitOpU16(OpGetLocal, uint16(vSlot))
-			c.emit(OpPutElem)
-		} else {
-			c.emitOpU16(OpGetLocal, uint16(vSlot))
-			c.emitFieldOp(OpPutField, pattern.Right.Str)
-		}
+		ref := c.prepareMemberRef(pattern)
+		c.emitOpU16(OpGetLocal, uint16(vSlot))
+		c.storeMemberRef(ref)
 	case NEmpty:
 		c.emit(OpPop)
 	default:
@@ -63,6 +56,11 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 	c.emit(OpIterCall) // source (on stack) -> iterator
 	c.emitByte(0)
 	c.emitOpU16(OpPutLocal, uint16(iterSlot))
+	// GetIterator reads "next" once, here, and every step calls that.
+	nextSlot := c.tempLocal()
+	c.emitOpU16(OpGetLocal, uint16(iterSlot))
+	c.emitFieldOp(OpGetField, "next")
+	c.emitOpU16(OpPutLocal, uint16(nextSlot))
 	resSlot := c.tempLocal()
 	doneSlot := c.tempLocal()
 	c.emit(OpFalse)
@@ -77,7 +75,7 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 	c.unwindPush(unwTryFinally)
 	for _, elem := range pattern.Args {
 		if elem.Kind == NEmpty {
-			c.emitIterStep(iterSlot, resSlot, doneSlot)
+			c.emitIterStep(iterSlot, nextSlot, resSlot, doneSlot)
 			c.emit(OpPop) // hole: consume one step and discard
 			continue
 		}
@@ -92,16 +90,9 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 			// their side effects — including a `yield` in the key — happen before
 			// next() is called; a `return` unwinding through that yield then closes
 			// the not-yet-drained iterator.
-			memberObjSlot, memberKeySlot := -1, -1
+			var restRef *memberRef
 			if kind == varAssign && restTarget != nil && restTarget.Kind == NMember {
-				memberObjSlot = c.tempLocal()
-				c.compileExpr(restTarget.Left)
-				c.emitOpU16(OpPutLocal, uint16(memberObjSlot))
-				if restTarget.Flags&1 != 0 { // computed key
-					memberKeySlot = c.tempLocal()
-					c.compileExpr(restTarget.Right)
-					c.emitOpU16(OpPutLocal, uint16(memberKeySlot))
-				}
+				restRef = c.prepareMemberRef(restTarget)
 			}
 			restSlot := c.tempLocal()
 			c.emit(OpArray)
@@ -109,7 +100,7 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 			c.emitOpU16(OpPutLocal, uint16(restSlot))
 			vSlot := c.tempLocal()
 			loopStart := len(c.fn.code)
-			c.emitIterStep(iterSlot, resSlot, doneSlot) // [value | undefined]
+			c.emitIterStep(iterSlot, nextSlot, resSlot, doneSlot) // [value | undefined]
 			c.emitOpU16(OpGetLocal, uint16(doneSlot))
 			restDone := c.emitJump(OpJmpTrue) // done: [undefined] left on the stack
 			c.emitOpU16(OpPutLocal, uint16(vSlot))
@@ -122,19 +113,10 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 			c.emitU32(uint32(loopStart))
 			c.patchJump(restDone)
 			c.emit(OpPop) // discard the trailing undefined
-			if memberObjSlot >= 0 {
-				// Store the drained array into the pre-evaluated member reference.
-				c.emitOpU16(OpGetLocal, uint16(memberObjSlot))
-				if memberKeySlot >= 0 {
-					c.emitOpU16(OpGetLocal, uint16(memberKeySlot))
-					c.emitOpU16(OpGetLocal, uint16(restSlot))
-					c.emit(OpPutElem)
-				} else {
-					c.emitOpU16(OpGetLocal, uint16(restSlot))
-					c.emitFieldOp(OpPutField, restTarget.Right.Str)
-				}
+			c.emitOpU16(OpGetLocal, uint16(restSlot))
+			if restRef != nil {
+				c.storeMemberRef(restRef) // through the pre-evaluated reference
 			} else {
-				c.emitOpU16(OpGetLocal, uint16(restSlot))
 				c.destructureTarget(restTarget, kind)
 			}
 			continue
@@ -148,31 +130,13 @@ func (c *compiler) destructureArrayIter(pattern *Node, kind VarKind) {
 		// (`[ obj[key()] ] = iter` evaluates key() before next()), so pre-evaluate
 		// it, then step, apply the default, and store.
 		if kind == varAssign && target.Kind == NMember {
-			objSlot := c.tempLocal()
-			c.compileExpr(target.Left)
-			c.emitOpU16(OpPutLocal, uint16(objSlot))
-			keySlot := -1
-			if target.Flags&1 != 0 { // computed key
-				keySlot = c.tempLocal()
-				c.compileExpr(target.Right)
-				c.emitOpU16(OpPutLocal, uint16(keySlot))
-			}
-			c.emitIterStep(iterSlot, resSlot, doneSlot)
+			ref := c.prepareMemberRef(target)
+			c.emitIterStep(iterSlot, nextSlot, resSlot, doneSlot)
 			c.applyDefault(defExpr)
-			vSlot := c.tempLocal()
-			c.emitOpU16(OpPutLocal, uint16(vSlot))
-			c.emitOpU16(OpGetLocal, uint16(objSlot))
-			if keySlot >= 0 {
-				c.emitOpU16(OpGetLocal, uint16(keySlot))
-				c.emitOpU16(OpGetLocal, uint16(vSlot))
-				c.emit(OpPutElem)
-			} else {
-				c.emitOpU16(OpGetLocal, uint16(vSlot))
-				c.emitFieldOp(OpPutField, target.Right.Str)
-			}
+			c.storeMemberRef(ref)
 			continue
 		}
-		c.emitIterStep(iterSlot, resSlot, doneSlot) // leaves the value (or undefined)
+		c.emitIterStep(iterSlot, nextSlot, resSlot, doneSlot) // leaves the value (or undefined)
 		nameDefaultTarget(target, defExpr)
 		c.applyDefault(defExpr)
 		c.destructureTarget(target, kind)
@@ -205,7 +169,7 @@ func (c *compiler) emitCloseIfNotDone(iterSlot, doneSlot int) {
 // emitIterStep leaves the next value from the iterator on the stack, or
 // undefined once the iterator is done, updating doneSlot. It never calls next()
 // again after the iterator reports done.
-func (c *compiler) emitIterStep(iterSlot, resSlot, doneSlot int) {
+func (c *compiler) emitIterStep(iterSlot, nextSlot, resSlot, doneSlot int) {
 	c.emitOpU16(OpGetLocal, uint16(doneSlot))
 	alreadyDone := c.emitJump(OpJmpTrue) // done -> push undefined
 	// Optimistically mark the iterator done before calling next(): a throw from
@@ -213,11 +177,13 @@ func (c *compiler) emitIterStep(iterSlot, resSlot, doneSlot int) {
 	// enclosing IteratorClose is correctly skipped. Reset to r.done on success.
 	c.emit(OpTrue)
 	c.emitOpU16(OpPutLocal, uint16(doneSlot))
-	// r = iter.next(); done = r.done
+	// r = next.call(iter); done = r.done
 	c.emitOpU16(OpGetLocal, uint16(iterSlot))
-	c.emitFieldOp(OpGetField2, "next")
+	c.emitOpU16(OpGetLocal, uint16(nextSlot))
 	c.emit(OpCallMethod)
 	c.emitU16(0)
+	c.emit(OpIterCall) // IteratorNext: the result must be an Object
+	c.emitByte(1)
 	c.emitOpU16(OpPutLocal, uint16(resSlot))
 	c.emitOpU16(OpGetLocal, uint16(resSlot))
 	c.emitFieldOp(OpGetField, "done")
@@ -324,82 +290,110 @@ func (c *compiler) destructureObject(pattern *Node, src int, kind VarKind) {
 			computedKeySlots = append(computedKeySlots, keySlot)
 			// A member target's reference is evaluated BEFORE the source property is
 			// read, so its object and key are observed ahead of the source's getter.
-			tObj, tKey, isMember := c.prepareMemberTarget(target)
+			ref := c.prepareMemberTarget(target, kind)
 			c.emitOpU16(OpGetLocal, uint16(src))
 			c.emitOpU16(OpGetLocal, uint16(keySlot))
 			c.emit(OpGetElem) // [val]
 			c.applyDefault(defExpr)
-			if isMember {
-				c.storeMemberTarget(target, tObj, tKey)
+			if ref != nil {
+				c.storeMemberRef(ref)
 			} else {
 				c.destructureTarget(target, kind)
 			}
 			continue
 		}
 		priorKeys = append(priorKeys, name)
-		tObj, tKey, isMember := c.prepareMemberTarget(target)
+		ref := c.prepareMemberTarget(target, kind)
 		c.emitOpU16(OpGetLocal, uint16(src))
 		c.emitFieldOp(OpGetField, name)
 		c.applyDefault(defExpr)
-		if isMember {
-			c.storeMemberTarget(target, tObj, tKey)
+		if ref != nil {
+			c.storeMemberRef(ref)
 			continue
 		}
 		c.destructureTarget(target, kind)
 	}
 }
 
-// prepareMemberTarget evaluates a destructuring target that is a member
-// reference (`{p: obj[k]} = src`) into temporaries, WITHOUT consuming a value.
-// The reference is evaluated before the source property is read — the spec
-// evaluates the DestructuringAssignmentTarget first — so `obj` and `k` are seen
-// before the source's getter runs. ok is false for any other target shape.
-func (c *compiler) prepareMemberTarget(target *Node) (objSlot, keySlot int, ok bool) {
-	// A name resolved through an object environment has an observable reference
-	// too (the with-object's HasProperty), and it is resolved before the source is
-	// read. Leave its base on the stack for storeMemberTarget's paired write.
-	if target != nil && target.Kind == NIdent && c.nameIsWithRouted(target.Str) {
-		c.emitWithVarBase(target.Str)
-		return -1, -1, true
-	}
-	if target == nil || target.Kind != NMember {
-		return 0, 0, false
-	}
-	objSlot = c.tempLocal()
-	c.compileExpr(target.Left)
-	c.emitOpU16(OpPutLocal, uint16(objSlot))
-	keySlot = -1
-	if target.Flags&1 != 0 { // computed
-		// The key expression is EVALUATED here, with the reference, but not
-		// coerced: EvaluatePropertyAccessWithExpressionKey leaves the raw value as
-		// the Reference's [[ReferencedName]], and ToPropertyKey runs in the paired
-		// PutValue — after the source property has been read.
-		keySlot = c.tempLocal()
-		c.compileExpr(target.Right)
-		c.emitOpU16(OpPutLocal, uint16(keySlot))
-	}
-	return objSlot, keySlot, true
+// memberRef is a member expression evaluated to a Reference and held in
+// temporaries until there is a value to store through it.
+//
+// The key expression of a computed one is EVALUATED with the reference but not
+// coerced: EvaluatePropertyAccessWithExpressionKey leaves the raw value as the
+// Reference's [[ReferencedName]], and ToPropertyKey runs in the paired PutValue.
+type memberRef struct {
+	node   *Node
+	obj    int  // the base object, or a super reference's receiver
+	base   int  // a super reference's base; -1 for an ordinary member
+	key    int  // the key, or -1 for a named one
+	withID bool // a with-routed identifier instead: its base is on the stack
 }
 
-// storeMemberTarget writes the top-of-stack value through a reference prepared
-// by prepareMemberTarget.
-func (c *compiler) storeMemberTarget(target *Node, objSlot, keySlot int) {
-	if objSlot < 0 { // with-routed identifier: [base, value] on the stack
-		c.emitWithVarRef(OpWithPutVar, target.Str)
+func (c *compiler) prepareMemberRef(n *Node) *memberRef {
+	r := &memberRef{node: n, obj: c.tempLocal(), base: -1, key: -1}
+	if isSuperMember(n) {
+		r.base, r.key = c.tempLocal(), c.tempLocal()
+		if c.emitSuperRef(n) {
+			c.emitOpU16(OpPutLocal, uint16(r.key))
+			c.emitOpU16(OpPutLocal, uint16(r.base))
+			c.emitOpU16(OpPutLocal, uint16(r.obj))
+		}
+		return r
+	}
+	c.compileExpr(n.Left)
+	c.emitOpU16(OpPutLocal, uint16(r.obj))
+	if n.Flags&1 != 0 { // computed
+		r.key = c.tempLocal()
+		c.compileExpr(n.Right)
+		c.emitOpU16(OpPutLocal, uint16(r.key))
+	}
+	return r
+}
+
+// storeMemberRef writes the top-of-stack value through a prepared reference,
+// consuming it.
+func (c *compiler) storeMemberRef(r *memberRef) {
+	if r.withID { // [base, value] on the stack
+		c.emitWithVarRef(OpWithPutVar, r.node.Str)
 		c.emit(OpPop)
 		return
 	}
 	vSlot := c.tempLocal()
 	c.emitOpU16(OpPutLocal, uint16(vSlot))
-	c.emitOpU16(OpGetLocal, uint16(objSlot))
-	if keySlot >= 0 {
-		c.emitOpU16(OpGetLocal, uint16(keySlot))
+	c.emitOpU16(OpGetLocal, uint16(r.obj))
+	switch {
+	case r.base >= 0:
+		c.emitOpU16(OpGetLocal, uint16(r.base))
+		c.emitOpU16(OpGetLocal, uint16(r.key))
+		c.emitOpU16(OpGetLocal, uint16(vSlot))
+		c.emit(OpPutSuperVal)
+		c.emit(OpPop)
+	case r.key >= 0:
+		c.emitOpU16(OpGetLocal, uint16(r.key))
 		c.emitOpU16(OpGetLocal, uint16(vSlot))
 		c.emit(OpPutElem)
-		return
+	default:
+		c.emitOpU16(OpGetLocal, uint16(vSlot))
+		c.emitFieldOp(OpPutField, r.node.Right.Str)
 	}
-	c.emitOpU16(OpGetLocal, uint16(vSlot))
-	c.emitFieldOp(OpPutField, target.Right.Str)
+}
+
+// prepareMemberTarget evaluates an object pattern's target reference WITHOUT
+// consuming a value, when it is one whose evaluation is observable: the spec
+// evaluates the DestructuringAssignmentTarget before reading the source
+// property. nil for any other target shape.
+func (c *compiler) prepareMemberTarget(target *Node, kind VarKind) *memberRef {
+	// A name resolved through an object environment has an observable reference
+	// too (the with-object's HasProperty). Leave its base on the stack for
+	// storeMemberRef's paired write.
+	if target != nil && target.Kind == NIdent && c.nameIsWithRouted(target.Str) {
+		c.emitWithVarBase(target.Str)
+		return &memberRef{node: target, withID: true}
+	}
+	if target == nil || target.Kind != NMember {
+		return nil
+	}
+	return c.prepareMemberRef(target)
 }
 
 // applyDefault replaces the top-of-stack value with defExpr if it is undefined.
@@ -545,36 +539,15 @@ func (c *compiler) buildSpreadArray(elems []*Node) {
 	c.emitOpU16(OpGetLocal, uint16(tSlot))
 }
 
-// superHomeBinding returns the captured binding whose value is the home object's
-// [[Prototype]] for a `super` reference: the parent constructor (*superctor*) in
-// a static context, otherwise the parent prototype (*superproto*). It looks
-// through enclosing arrows to the nearest method/block boundary.
-func (c *compiler) superHomeBinding() string {
-	for e := c; e != nil; e = e.enclosing {
-		if e.fn == nil || e.fn.isArrow {
-			continue
-		}
-		if e.staticSuper {
-			return "*superctor*"
-		}
-		break
-	}
-	return "*superproto*"
-}
-
-// hasClassSuper reports whether a `super` reference resolves to a class's home
-// binding (*superproto* / *superctor*) rather than an object-literal method's
-// runtime [[HomeObject]]. The nearest enclosing non-arrow function decides:
-// a class element (isClassElement) captures the class binding, an object method
-// does not. Arrows are transparent — they inherit the enclosing method's super.
-// (A plain local lookup would misfire, since a *superproto* local left in an
-// enclosing scope by a sibling class is not this method's super binding.)
 // superAvailable reports whether a `super` reference is permitted here: the
 // nearest enclosing non-arrow function must be an object method, a class element,
 // or a class constructor (each carries a [[HomeObject]] / class-super bindings).
 // Used to decide whether a direct eval at this site may contain `super`.
 func (c *compiler) superAvailable() bool {
 	for e := c; e != nil; e = e.enclosing {
+		if e.borrowed != nil {
+			return e.borrowed.superAllowed
+		}
 		if e.fn == nil || e.fn.isArrow {
 			continue
 		}
@@ -583,28 +556,10 @@ func (c *compiler) superAvailable() bool {
 	return false
 }
 
-func (c *compiler) hasClassSuper() bool {
-	for e := c; e != nil; e = e.enclosing {
-		if e.fn == nil || e.fn.isArrow {
-			continue
-		}
-		// Only a *derived* class element captures *superproto* / *superctor*. A
-		// base class element (no heritage) has neither, so — like an object
-		// method — its super resolves via the element's [[HomeObject]] (the
-		// class prototype for an instance element, the class for a static one).
-		return e.fn.isClassElement && e.fn.classIsDerived
-	}
-	return false
-}
-
-// emitSuperBase pushes the object a super reference looks up on: a class home
-// binding (*superproto* / *superctor*) inside a class element, or an object
-// method's [[HomeObject]].[[Prototype]] (via OpGetSuper). Returns false when
-// super is not available in the current context.
+// emitSuperBase pushes GetSuperBase: the [[Prototype]] of the enclosing method's
+// [[HomeObject]], as it is at this moment (OpGetSuper). Returns false when super
+// is not available in the current context.
 func (c *compiler) emitSuperBase() bool {
-	if c.hasClassSuper() {
-		return c.resolveClassBinding(c.superHomeBinding())
-	}
 	if c.methodForInheritedSuper() != nil {
 		c.markInheritedSuper()
 		c.emit(OpGetSuper)
@@ -620,6 +575,58 @@ func (c *compiler) emitSuperBase() bool {
 		return true
 	}
 	return false
+}
+
+// isSuperMember reports whether n is `super.x` or `super[k]`.
+func isSuperMember(n *Node) bool {
+	return n != nil && n.Kind == NMember && n.Left != nil && n.Left.Kind == NIdent && n.Left.Str == "super"
+}
+
+// emitSuperRef evaluates a SuperProperty to a Super Reference, leaving
+// [receiver, base, key] for OpGetSuperVal or OpPutSuperVal to consume.
+//
+// The order is SuperProperty's own and all of it is observable: `this` is read
+// first, so an uninitialised one throws before a computed key is evaluated, and
+// the base is taken after the key, so a key expression that changes the
+// prototype chain is seen. The key is left as it is, for the read or the write
+// to coerce.
+func (c *compiler) emitSuperRef(n *Node) bool {
+	c.emitSuperThis()
+	if n.Flags&1 != 0 { // computed
+		c.compileExpr(n.Right)
+		if !c.emitSuperBase() {
+			c.syntaxErrorf("'super' keyword unexpected here")
+			return false
+		}
+		c.emit(OpSwap)
+		return true
+	}
+	if !c.emitSuperBase() {
+		c.syntaxErrorf("'super' keyword unexpected here")
+		return false
+	}
+	c.emitConst(c.rt.internString(n.Right.Str))
+	return true
+}
+
+// superRefSlots evaluates a SuperProperty once into temporaries, for the forms
+// that both read and write it. push re-creates [receiver, base, key].
+func (c *compiler) superRefSlots(n *Node, coerceKey bool) (push func(), ok bool) {
+	recvSlot, baseSlot, keySlot := c.tempLocal(), c.tempLocal(), c.tempLocal()
+	if !c.emitSuperRef(n) {
+		return nil, false
+	}
+	if coerceKey {
+		c.emit(OpToPropkey) // once, reused by the read and the write
+	}
+	c.emitOpU16(OpPutLocal, uint16(keySlot))
+	c.emitOpU16(OpPutLocal, uint16(baseSlot))
+	c.emitOpU16(OpPutLocal, uint16(recvSlot))
+	return func() {
+		c.emitOpU16(OpGetLocal, uint16(recvSlot))
+		c.emitOpU16(OpGetLocal, uint16(baseSlot))
+		c.emitOpU16(OpGetLocal, uint16(keySlot))
+	}, true
 }
 
 // borrowedSuperCompiler returns the direct-eval compiler whose borrowed caller
@@ -643,15 +650,8 @@ func (c *compiler) borrowedSuperCompiler() *compiler {
 }
 
 // emitSuperThis pushes the `this` a super reference uses as its accessor
-// receiver: the captured *this* in a class element, the dynamic `this` in an
-// object-literal method.
+// receiver.
 func (c *compiler) emitSuperThis() {
-	if c.hasClassSuper() {
-		if !c.resolveClassBinding("*this*") {
-			c.emit(OpUndef)
-		}
-		return
-	}
 	// The synthetic *this* binding, exactly as a `this` expression reads it: an
 	// arrow (in a method or in eval code) has none of its own and captures the
 	// enclosing one.
@@ -660,8 +660,8 @@ func (c *compiler) emitSuperThis() {
 	}
 }
 
-// resolveClassBinding emits a load of a captured class binding (*superctor* /
-// *superproto* / *this*), returning false if it's not in scope.
+// resolveClassBinding emits a load of a synthetic binding (*classctor* /
+// *this*), returning false if it's not in scope.
 func (c *compiler) resolveClassBinding(name string) bool {
 	if slot := c.resolveLocal(name); slot >= 0 {
 		c.emitOpU16(OpGetLocal, uint16(slot))
@@ -679,10 +679,13 @@ func (c *compiler) resolveClassBinding(name string) bool {
 // binding lexically), which is the only place a SuperCall is allowed.
 func (c *compiler) inDerivedCtor() bool {
 	for e := c; e != nil; e = e.enclosing {
+		if e.borrowed != nil {
+			return e.borrowed.superCallAllowed
+		}
 		if e.fn == nil || e.fn.isArrow {
 			continue
 		}
-		return e.fn.isDerivedCtor
+		return e.fn.isDerivedCtor && !e.inFieldInit
 	}
 	return false
 }
@@ -693,7 +696,7 @@ func (c *compiler) compileSuperCall(n *Node) {
 	// A SuperCall is only legal inside a derived class constructor (arrows are
 	// transparent to super, so a super() nested in an arrow of the constructor is
 	// fine); in any other method or function it is an early SyntaxError, even
-	// though *superctor* is visible there as an upvalue.
+	// though *classctor* is visible there as an upvalue.
 	if !c.inDerivedCtor() {
 		c.syntaxErrorf("'super' keyword unexpected here")
 		return
@@ -712,13 +715,15 @@ func (c *compiler) compileSuperCall(n *Node) {
 		c.emit(OpSpecialObj)
 		c.emitByte(2)
 	}
-	// Push the running class's constructor; OpSuperApply takes its [[Prototype]]
-	// so a class whose prototype was reassigned calls the new parent.
+	// GetSuperConstructor: the [[Prototype]] of the running class, so one whose
+	// prototype was reassigned calls the new parent. Read before the arguments are
+	// evaluated, though whether it is a constructor is not asked until after.
 	if !c.resolveClassBinding("*classctor*") { // [newtarget, classctor]
 		c.syntaxErrorf("'super' keyword unexpected here")
 		return
 	}
-	c.buildSpreadArray(n.Args) // [newtarget, classctor, argsArray]
+	c.emit(OpGetProto)         // [newtarget, superctor]
+	c.buildSpreadArray(n.Args) // [newtarget, superctor, argsArray]
 	// BindThisValue: a second super() for the same `this` is a ReferenceError,
 	// but only AFTER the parent has been constructed again (observable). Tell
 	// OpSuperApply which binding holds `this` so it can make that check itself —
@@ -752,45 +757,27 @@ func (c *compiler) compileSuperCall(n *Node) {
 	c.emitInstanceFieldInit()
 }
 
-// compileSuperMethodCall compiles `super.method(...)`: it invokes the parent
-// prototype's method with the current `this`. The lookup base is a class home
-// binding (*superproto* / *superctor*) inside a class element, or the object
-// method's [[HomeObject]].[[Prototype]] (via OpGetSuper) inside an object
-// literal method.
+// compileSuperMethodCall compiles `super.method(...)`: the method is looked up
+// through the Super Reference and called with the current `this`.
 func (c *compiler) compileSuperMethodCall(n *Node) {
 	member := n.Left
-	// emitSuperBase / emitSuperThis are the shared helpers: they also cover a
-	// direct eval nested in a method/constructor (c.borrowed.superAllowed), so
-	// `super.method()` inside such an eval resolves like it does in the method.
-	emitSuperBase := c.emitSuperBase
-	emitSuperThis := c.emitSuperThis
-	emitMethod := func() {
-		if member.Flags&1 != 0 {
-			c.compileExpr(member.Right)
-			c.emit(OpGetElem)
-		} else {
-			c.emitFieldOp(OpGetField, member.Right.Str)
-		}
-	}
 	// Spread args: emit [method, this, argsArray] for APPLY.
 	if hasSpread(n.Args) {
-		if !emitSuperBase() {
-			c.syntaxErrorf("'super' keyword unexpected here")
+		if !c.emitSuperRef(member) {
 			return
 		}
-		emitMethod()               // [method]
-		emitSuperThis()            // [method, this]
+		c.emit(OpGetSuperVal)      // [method]
+		c.emitSuperThis()          // [method, this]
 		c.buildSpreadArray(n.Args) // [method, this, argsArray]
 		c.emit(OpApply)
 		c.emitU16(0)
 		return
 	}
-	emitSuperThis() // [this]
-	if !emitSuperBase() {
-		c.syntaxErrorf("'super' keyword unexpected here")
+	c.emitSuperThis() // [this]
+	if !c.emitSuperRef(member) {
 		return
 	}
-	emitMethod() // [this, method]
+	c.emit(OpGetSuperVal) // [this, method]
 	for _, a := range n.Args {
 		c.compileExpr(a)
 	}
@@ -1047,26 +1034,17 @@ func (c *compiler) compileClass(n *Node) {
 	privDepth := len(c.classPrivateEnvs)
 	defer func() { c.classPrivateEnvs = c.classPrivateEnvs[:privDepth] }()
 
-	// The *superctor* / *superproto* / *classctor* slots this definition is about
-	// to add belong to the class, not to the code around it — but addLocal puts
-	// them in the enclosing function, where they would go on shadowing after the
-	// definition ends. A method that used super and then merely mentioned a class
-	// expression started resolving super against THAT class's parent:
-	//
-	//	class B extends A {
-	//	  static m() { const C = class extends Object {}; return super.ext(); }
-	//	}
-	//
-	// resolved super to Object rather than A. In the heritage position it was
-	// worse — the slot was not filled yet, so super was undefined.
-	//
-	// The class's own methods capture these as upvalues while they compile, so
-	// hiding the slots afterwards costs nothing and restores the enclosing
-	// binding for everything that follows.
+	// The *classctor* slot this definition is about to add belongs to the class,
+	// not to the code around it — but addLocal puts it in the enclosing function,
+	// where it would go on shadowing after the definition ends, and a super() that
+	// followed a class expression in a constructor would construct THAT class's
+	// parent. The constructor captures it as an upvalue while it compiles, so
+	// hiding the slot afterwards costs nothing and restores the enclosing binding
+	// for everything that follows.
 	slotMark := len(c.locals)
 	defer func() {
 		for i := slotMark; i < len(c.locals); i++ {
-			if name := c.locals[i].name; name == "*superctor*" || name == "*superproto*" || name == "*classctor*" {
+			if name := c.locals[i].name; name == "*classctor*" {
 				c.locals[i].dead = true
 			}
 		}
@@ -1076,7 +1054,7 @@ func (c *compiler) compileClass(n *Node) {
 	// class body: methods close over it, and it is unaffected by reassignment of
 	// any outer binding of the same name (class.lexical-name).
 	classNameSlot := -1
-	if n.Str != "" {
+	if n.Str != "" && n.Flags&fnInferredName == 0 {
 		c.scopeDepth++
 		classNameSlot = c.declareLexical(n.Str, true)
 		// The binding starts uninitialized (TDZ) so a computed member key that
@@ -1118,27 +1096,20 @@ func (c *compiler) compileClass(n *Node) {
 		ctorFn.SrcEnd = n.SrcEnd
 	}
 	ctorFn.Flags |= fnClassCtor // must be invoked with `new`
-	// Bind super BEFORE compiling the constructor/methods so their bodies can
-	// capture *superctor* / *superproto* as upvalues (for super() / super.x).
+	// Bind *classctor* BEFORE compiling the constructor so its body can capture it
+	// as an upvalue (for super()).
 	superSlot, superProtoSlot, classCtorSlot := -1, -1, -1
 	if n.Left != nil {
-		// Each class needs its OWN *superctor* / *superproto* slot: declareVar
-		// reuses a same-named binding in scope, so two sibling derived classes
-		// would share one slot and the later class's parent would clobber the
-		// earlier's — turning the earlier's super() into infinite self-recursion.
-		// The heritage is compiled BEFORE this class's *superctor* exists. It is
-		// evaluated in the enclosing scope, so a super in it belongs to the code
-		// around the class — `class extends super.extend()` inside a static method
-		// means the method's super, not the one being established here. Declaring
-		// the slot first put an unassigned binding in the way and made that read
-		// undefined.
+		// The heritage is evaluated in the enclosing scope, so a super in it belongs
+		// to the code around the class — `class extends super.extend()` inside a
+		// static method means the method's super.
 		c.compileExpr(n.Left)
-		superSlot = c.addLocal("*superctor*", false)
+		superSlot = c.tempLocal()
 		c.emitOpU16(OpPutLocal, uint16(superSlot))
 		// The heritage must be null or a constructor, checked at class definition.
 		c.emitOpU16(OpGetLocal, uint16(superSlot))
 		c.emit(OpChkCtor)
-		superProtoSlot = c.addLocal("*superproto*", false)
+		superProtoSlot = c.tempLocal()
 		// superproto = (superctor == null) ? null : superctor.prototype
 		c.emitOpU16(OpGetLocal, uint16(superSlot))
 		c.emit(OpDup)
@@ -1247,12 +1218,11 @@ func (c *compiler) compileClass(n *Node) {
 	c.emitFieldOp(OpGetField, "prototype")
 	c.emitOpU16(OpPutLocal, uint16(protoSlot))
 
-	// The constructor gets a [[HomeObject]] too, like every other method. It is
-	// only observable through a direct eval — `super.x` written in the
-	// constructor's own source resolves against the class's *superproto* binding
-	// — but eval code borrows the running closure's home, and without this there
-	// was none to borrow. setMethodHome is a no-op unless the function is marked
-	// usesSuper, so this costs nothing for a constructor that cannot need it.
+	// The constructor gets a [[HomeObject]] too, like every other method. Its own
+	// `super.x` and that of an instance field initializer, which runs inside the
+	// constructor reads it, and eval code borrows the running closure's.
+	// setMethodHome is a no-op unless the function is marked usesSuper, so this
+	// costs nothing for a constructor that cannot need it.
 	c.emitOpU16(OpGetLocal, uint16(protoSlot))
 	c.emitOpU16(OpGetLocal, uint16(ctorSlot))
 	c.emit(OpSetHomeObj)
@@ -1298,11 +1268,8 @@ func (c *compiler) compileClass(n *Node) {
 			continue
 		}
 		target := protoSlot
-		c.pendingStaticSuper = false
-		c.pendingClassDerived = n.Left != nil
 		if m.Flags&fnStatic != 0 {
 			target = ctorSlot
-			c.pendingStaticSuper = true // a static method's home is the constructor
 		}
 		if m.Flags&fnComputed != 0 {
 			if m.Flags&(fnGetter|fnSetter) != 0 {
@@ -1404,10 +1371,9 @@ func (c *compiler) compileClass(n *Node) {
 			body := &Node{Kind: NBlock, Args: m.Args}
 			blockFn := &Node{Kind: NFunc, Body: body, Flags: fnClassBody}
 			c.emitOpU16(OpGetLocal, uint16(ctorSlot)) // this
-			c.pendingStaticSuper = true               // a static block's home is the constructor
-			c.pendingClassDerived = n.Left != nil
-			c.compileFunc(blockFn) // func
-			c.emit(OpCallMethod)   // [this, func] -> result
+			c.compileFunc(blockFn)                    // func
+			c.emit(OpSetHomeObj)                      // [ctor, func]: the constructor is its [[HomeObject]]
+			c.emit(OpCallMethod)                      // [this, func] -> result
 			c.emitU16(0)
 			c.emit(OpPop)
 			continue
@@ -1424,10 +1390,9 @@ func (c *compiler) compileClass(n *Node) {
 			c.emitOpU16(OpGetLocal, uint16(se.keySlot)) // [ctor, key]
 		}
 		c.emitOpU16(OpGetLocal, uint16(ctorSlot)) // [… , this]
-		c.pendingStaticSuper = true
-		c.pendingClassDerived = n.Left != nil
-		c.compileFunc(initFn) // [… , this, initFn]
-		c.emit(OpCallMethod)  // [… , value]
+		c.compileFunc(initFn)                     // [… , this, initFn]
+		c.emit(OpSetHomeObj)
+		c.emit(OpCallMethod) // [… , value]
 		c.emitU16(0)
 		if se.keySlot >= 0 {
 			// CreateDataPropertyOrThrow on a computed key: a static field named
@@ -1579,7 +1544,7 @@ func (c *compiler) compileChainLink(n *Node, bail *[]int) {
 	case NMember:
 		// A super-property base (`super.a?.b`) reads through the super binding, not
 		// an ordinary receiver on the stack.
-		if n.Left != nil && n.Left.Kind == NIdent && n.Left.Str == "super" {
+		if isSuperMember(n) {
 			c.compileSuperMember(n) // leaves the super-property value
 			return
 		}
@@ -1619,17 +1584,11 @@ func (c *compiler) compileChainCall(n *Node, bail *[]int) {
 	}
 	// A super method callee (`super.m?.()`) reads the method through the super
 	// binding and calls it with the method's `this`, not an ordinary receiver.
-	if callee.Kind == NMember && callee.Left != nil && callee.Left.Kind == NIdent && callee.Left.Str == "super" {
-		if !c.emitSuperBase() { // [base]
-			c.syntaxErrorf("'super' keyword unexpected here")
+	if isSuperMember(callee) {
+		if !c.emitSuperRef(callee) {
 			return
 		}
-		if callee.Flags&1 != 0 { // method = base[key]
-			c.compileExpr(callee.Right)
-			c.emit(OpGetElem)
-		} else {
-			c.emitFieldOp(OpGetField, callee.Right.Str)
-		} // [method]
+		c.emit(OpGetSuperVal) // [method]
 		if guardCallee {
 			c.emitGuard(bail) // [method] (balanced on bail)
 		}
@@ -1750,9 +1709,14 @@ func (c *compiler) compileTaggedTemplate(n *Node, tail bool) {
 	// undefined (OpCall). In a return's tail position, tail is set and the frame is
 	// reused via TAIL_CALL / TAIL_CALL_METHOD.
 	member := n.Left
-	isMember := member != nil && member.Kind == NMember &&
-		!(member.Left != nil && member.Left.Kind == NIdent && member.Left.Str == "super")
-	if isMember {
+	isMember := member != nil && member.Kind == NMember
+	if isSuperMember(member) {
+		c.emitSuperThis() // [this]
+		if !c.emitSuperRef(member) {
+			return
+		}
+		c.emit(OpGetSuperVal) // [this, fn]
+	} else if isMember {
 		c.compileExpr(member.Left) // [this]
 		if member.Flags&1 != 0 {   // computed key
 			c.emit(OpDup)

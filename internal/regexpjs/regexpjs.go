@@ -47,9 +47,6 @@ type Regexp struct {
 	// groups before all named ones, back into left-to-right order. nil when the
 	// pattern has no named groups (no reordering needed).
 	groupPlan []groupSlot
-	// quantParent maps each ECMAScript capture group to a quantified enclosing
-	// capture group (or 0). See quantifiedParents.
-	quantParent []int
 
 	// fast is the pattern translated to RE2 syntax and compiled by Go's own
 	// regexp, used on ASCII subjects; nil when the pattern has no faithful
@@ -249,52 +246,6 @@ func modifiedDotAll(rs []rune, i int, outer bool) bool {
 	return outer
 }
 
-// asciiFoldOutliers are the two characters whose .NET case-insensitive matching
-// crosses the ASCII boundary that ECMAScript's non-Unicode Canonicalize keeps:
-// it uppercases a single code point and then REFUSES the result when a
-// non-ASCII character would become an ASCII one. So `/\u212a/i` must not match
-// "k", and `/\u017f/i` must not match "s".
-var asciiFoldOutliers = map[rune]bool{0x212A: true, 0x017F: true}
-
-// isolateAsciiFoldOutliers wraps those characters in a `(?-i:…)` region so
-// regexp2's IgnoreCase cannot fold them. Only outside a character class, where
-// a group is not expressible.
-func isolateAsciiFoldOutliers(src string) string {
-	rs := []rune(src)
-	var out strings.Builder
-	inClass := false
-	for i := 0; i < len(rs); i++ {
-		c := rs[i]
-		if c == '\\' && i+1 < len(rs) {
-			if r, n := hexEscapeAt(src, len(string(rs[:i]))); n > 0 && asciiFoldOutliers[rune(r)] && !inClass {
-				out.WriteString("(?-i:")
-				out.WriteString(string(rs[i : i+n]))
-				out.WriteString(")")
-				i += n - 1
-				continue
-			}
-			out.WriteRune(c)
-			out.WriteRune(rs[i+1])
-			i++
-			continue
-		}
-		switch c {
-		case '[':
-			inClass = true
-		case ']':
-			inClass = false
-		}
-		if !inClass && asciiFoldOutliers[c] {
-			out.WriteString("(?-i:")
-			out.WriteRune(c)
-			out.WriteString(")")
-			continue
-		}
-		out.WriteRune(c)
-	}
-	return out.String()
-}
-
 // annexBIdentityEscapes rewrites the escapes regexp2 gives a .NET meaning but
 // ECMAScript's Annex B IdentityEscape leaves as the plain character: `\a` is BEL
 // in .NET and the letter "a" here, and `\A` / `\Z` / `\z` / `\G` are .NET
@@ -312,6 +263,15 @@ func annexBIdentityEscapes(src string) string {
 		}
 		switch rs[i+1] {
 		case 'a', 'e', 'A', 'Z', 'z', 'G':
+			out.WriteRune(rs[i+1])
+		case 'u', 'x':
+			// Only a complete escape names a character; `\u{41}` without the u flag
+			// is forty-one u's.
+			if _, n := hexEscapeRune(rs, i); n == 0 || rs[i+2] == '{' {
+				out.WriteRune(rs[i+1])
+				break
+			}
+			out.WriteRune(rs[i])
 			out.WriteRune(rs[i+1])
 		default:
 			out.WriteRune(rs[i])
@@ -343,6 +303,16 @@ func clampQuantifiers(src string) string {
 			out.WriteRune(c)
 			out.WriteRune(rs[i+1])
 			i++
+			// The braces of `\u{…}` are part of the escape, not a count. (Outside
+			// Unicode mode the escape has been rewritten away by now.)
+			if rs[i] == 'u' && i+1 < len(rs) && rs[i+1] == '{' {
+				for i++; i < len(rs) && rs[i] != '}'; i++ {
+					out.WriteRune(rs[i])
+				}
+				if i < len(rs) {
+					out.WriteByte('}')
+				}
+			}
 			continue
 		}
 		switch c {
@@ -690,7 +660,11 @@ func joinSurrogateEscapes(src string) string {
 
 // escapeLoneSurrogates rewrites every unpaired surrogate in a pattern as its
 // \uXXXX escape, leaving everything else alone. See the note in Compile.
-func escapeLoneSurrogates(src string) string {
+//
+// In Unicode mode it is spelled \u{XXXX}, which names the same character but
+// never pairs with an escape beside it: `\uD83D` followed by an actual U+DC38 is
+// two characters, where `\uD83D\uDC38` is one.
+func escapeLoneSurrogates(src string, unicode bool) string {
 	if !hasLoneSurrogate(src) {
 		return src
 	}
@@ -700,7 +674,11 @@ func escapeLoneSurrogates(src string) string {
 		c, size := decodeWTF8(src[i:])
 		i += size
 		if c >= 0xD800 && c <= 0xDFFF {
-			fmt.Fprintf(&b, `\u%04X`, c)
+			if unicode {
+				fmt.Fprintf(&b, `\u{%04X}`, c)
+			} else {
+				fmt.Fprintf(&b, `\u%04X`, c)
+			}
 			continue
 		}
 		b.WriteRune(c)
@@ -795,7 +773,7 @@ func Compile(pattern, flags string) (*Regexp, error) {
 	// as the literal one — which always worked, because its source was already
 	// escapes. r.Source keeps the original: `re.source` must report what the
 	// author wrote.
-	pattern = escapeLoneSurrogates(pattern)
+	pattern = escapeLoneSurrogates(pattern, strings.ContainsAny(flags, "uv"))
 	seen := map[rune]bool{}
 	opts := regexp2.RegexOptions(regexp2.ECMAScript)
 	for _, f := range flags {
@@ -907,11 +885,6 @@ func Compile(pattern, flags string) (*Regexp, error) {
 		}
 		src = t
 	}
-	// Under the u+i flags, expand special-fold letters (S↔ſ, K↔K, …) into their
-	// full orbit so regexp2's IgnoreCase does not miss them.
-	if r.Unicode && r.IgnoreCase {
-		src = expandCaseFold(src)
-	}
 	// Outside Unicode mode a pattern is a sequence of UTF-16 code units, so an
 	// astral literal stands for its surrogate pair — and the subject is matched
 	// in code units too. Spell the pair out so both sides agree. (In a class this
@@ -920,9 +893,6 @@ func Compile(pattern, flags string) (*Regexp, error) {
 	if !r.Unicode {
 		src = splitAstralLiterals(src)
 		src = annexBIdentityEscapes(src)
-		if r.IgnoreCase {
-			src = isolateAsciiFoldOutliers(src)
-		}
 	} else {
 		src = joinSurrogateEscapes(src)
 	}
@@ -932,7 +902,6 @@ func Compile(pattern, flags string) (*Regexp, error) {
 	if r.Unicode {
 		src = translateWordClass(src, r.IgnoreCase)
 	}
-	r.quantParent = quantifiedParents(src)
 	src = clampQuantifiers(src)
 	src = translateDot(src, r.DotAll)
 	if src == "" {
@@ -1108,12 +1077,6 @@ func (r *Regexp) exec(input []rune, start int) (*Match, error) {
 		return gg
 	}
 	out := &Match{Index: m.Index, Groups: make([]Group, len(groups))}
-	// A quantifier resets the captures inside its body at the start of each
-	// iteration, so a group whose last capture lies outside its quantified
-	// parent's last capture did not participate in the final one. regexp2 keeps
-	// the earlier capture; drop it. Deferred because the group-plan path below
-	// rebuilds out.Groups first.
-	defer func() { r.dropStaleCaptures(out) }()
 	// With a plan, the ECMAScript groups are read by name (or by regexp2's
 	// unnamed numbering) rather than by position: regexp2 numbers unnamed groups
 	// first, and several ECMAScript names may share one regexp2 group.
@@ -1210,6 +1173,10 @@ func annexBClassRanges(src string) string {
 // word set, since they fold to "s" and "k".
 const wordClassUnicodeI = `0-9A-Za-z_\u017F\u212A`
 
+// nonWordClassUnicodeI is its complement, as the members of a class: a
+// complement cannot be written inside one any other way.
+const nonWordClassUnicodeI = `\x00-/:-@\[-\^\x60{-\u017E\u0180-\u2129\u212B-\u{10FFFF}`
+
 // wordClassPlain is \w with ignoreCase inactive — exactly the ASCII word set.
 const wordClassPlain = `0-9A-Za-z_`
 
@@ -1248,9 +1215,9 @@ func translateWordClass(src string, ignoreCase bool) string {
 				i++
 				continue
 			case 'W':
-				// Inside a class a complement cannot be spelled inline; regexp2's own
-				// \W stands, which only differs for ſ / K.
-				if inClass > 0 {
+				if inClass > 0 && cur() {
+					b.WriteString(nonWordClassUnicodeI)
+				} else if inClass > 0 {
 					b.WriteString(`\W`)
 				} else {
 					b.WriteString("[^" + set() + "]")
@@ -1259,11 +1226,10 @@ func translateWordClass(src string, ignoreCase bool) string {
 				continue
 			case 'b', 'B':
 				// A word boundary is defined by the same word set, so it changes with
-				// the region too. Only a region that DISAGREES with the flag needs
-				// spelling out — elsewhere regexp2's own \b is already right, and the
-				// lookaround form is more expensive. (`\b` inside a class is a
-				// backspace, not a boundary.)
-				if inClass > 0 || cur() == ignoreCase {
+				// the region too. regexp2's own \b is the ASCII one, and the lookaround
+				// form is more expensive, so only the wider set is spelled out. (`\b`
+				// inside a class is a backspace, not a boundary.)
+				if inClass > 0 || !cur() {
 					break
 				}
 				w := "[" + set() + "]"

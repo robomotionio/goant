@@ -639,7 +639,6 @@ func (c *compiler) compileFunc(n *Node) {
 			isGenerator:    n.Flags&fnGenerator != 0,
 			isClassCtor:    n.Flags&fnClassCtor != 0,
 			isClassElement: n.Flags&(fnClassBody|fnClassCtor) != 0,
-			classIsDerived: c.pendingClassDerived,
 			isMethod:       n.Flags&(fnMethod|fnGetter|fnSetter) != 0 && n.Flags&fnClassCtor == 0,
 			isStrict:       c.fn.isStrict,
 			metaCell:       c.fn.metaCell,
@@ -659,11 +658,9 @@ func (c *compiler) compileFunc(n *Node) {
 	child.classDerived = c.pendingClassDerived
 	child.fieldKeys = c.pendingFieldKeys
 	child.fn.isDerivedCtor = child.classDerived && child.fn.isClassCtor
-	child.staticSuper = c.pendingStaticSuper
 	c.pendingClassFields = nil
 	c.pendingClassDerived = false
 	c.pendingFieldKeys = nil
-	c.pendingStaticSuper = false
 	child.compileFunctionBody(n)
 	if child.err != nil {
 		if c.err == nil {
@@ -1065,7 +1062,7 @@ func (c *compiler) compileFunctionBody(n *Node) {
 		// A class constructor's implicit completion returns its (possibly
 		// super-rebound) `this`, so subclassing an exotic native yields the object
 		// super() constructed rather than the pre-allocated ordinary one.
-		if c.fn.isClassCtor {
+		if c.fn.isClassCtor && !c.fn.isDerivedCtor { // a derived one's is derivedCtorReturn's business
 			if slot := c.resolveLocal("*this*"); slot >= 0 {
 				c.emitOpU16(OpGetLocal, uint16(slot))
 				c.emit(OpReturn)
@@ -1233,8 +1230,7 @@ func (c *compiler) compileTailCall(n *Node) bool {
 	if n.Left != nil && n.Left.Kind == NIdent && n.Left.Str == "super" {
 		return false
 	}
-	if n.Left != nil && n.Left.Kind == NMember && n.Left.Left != nil &&
-		n.Left.Left.Kind == NIdent && n.Left.Left.Str == "super" {
+	if isSuperMember(n.Left) {
 		return false
 	}
 	if n.Left != nil && n.Left.Kind == NMember {
@@ -1275,8 +1271,7 @@ func (c *compiler) compileCall(n *Node) {
 		c.compileSuperCall(n)
 		return
 	}
-	if n.Left != nil && n.Left.Kind == NMember && n.Left.Left != nil &&
-		n.Left.Left.Kind == NIdent && n.Left.Left.Str == "super" {
+	if isSuperMember(n.Left) {
 		c.compileSuperMethodCall(n)
 		return
 	}

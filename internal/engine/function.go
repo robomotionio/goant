@@ -304,6 +304,21 @@ func (rt *Runtime) newTargetProtoE(fallback Value) (Value, *ThrowError) {
 	if rt.pendingNewTarget.IsUndefined() {
 		return fallback, nil
 	}
+	if rt.pendingNewTargetProto == tEmpty {
+		// Not read yet: see constructWithTarget.
+		nt := rt.pendingNewTarget
+		p, e := rt.getField(nt, "prototype")
+		if e != nil {
+			return mkundef(), e
+		}
+		if p.IsObjectType() {
+			return p, nil
+		}
+		if e := rt.checkFunctionRealm(nt); e != nil {
+			return mkundef(), e
+		}
+		return rt.intrinsicInRealmOf(nt, fallback), nil
+	}
 	if rt.pendingNewTargetProtoErr != nil {
 		return mkundef(), rt.pendingNewTargetProtoErr
 	}
@@ -377,6 +392,23 @@ func (rt *Runtime) callCrossRealm(realm uint32, fnVal, thisVal Value, args []Val
 	return v, e
 }
 
+// callFromConstructor makes an ordinary call on behalf of a built-in constructor
+// that is still running.
+//
+// new.target is handed over in a field rather than as an argument, and the
+// built-in reads it whenever its algorithm gets to it, so it is still set while
+// an earlier step calls out to JavaScript — a valueOf, an iterator, a getter.
+// That callee was not invoked with new and must not think so; and an
+// interpreted one would consume the field, leaving the constructor to conclude
+// that it was not either.
+func (rt *Runtime) callFromConstructor(fnVal, thisVal Value, args []Value) (Value, *ThrowError) {
+	nt, ntProto, ntErr := rt.pendingNewTarget, rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr
+	rt.pendingNewTarget = mkundef()
+	v, e := rt.callValue(fnVal, thisVal, args)
+	rt.pendingNewTarget, rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr = nt, ntProto, ntErr
+	return v, e
+}
+
 // inRealm runs f with r as the running realm, on behalf of code running in rt.
 //
 // Most of what a Runtime holds is either the realm's own or is found by the
@@ -401,6 +433,7 @@ func (rt *Runtime) inRealm(r *Runtime, f func()) {
 	}()
 	r.pendingNewTarget = rt.pendingNewTarget
 	r.pendingNewTargetProto, r.pendingNewTargetProtoErr = rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr
+	r.constructCall, rt.constructCall = rt.constructCall, false
 	r.nativeDepth += rt.nativeDepth
 	r.crossCaller, r.crossDepth = rt, r.frameDepth+1
 	r.frameStrict = rt.frameStrict
@@ -474,17 +507,32 @@ func (rt *Runtime) constructWithTarget(fnVal Value, args []Value, newTarget Valu
 	// calls newTargetProtoE at its own OrdinaryCreateFromConstructor step, so a
 	// throwing getter is observed exactly once and in spec order (after any
 	// earlier argument validation).
-	p, perr := rt.getField(newTarget, "prototype")
-	proto := mknull()
-	if perr == nil && p.IsObjectType() {
-		proto = p
+	//
+	// Except by the constructors that have something to do first which running a
+	// getter could interfere with, or which may fail without having run it: they
+	// are flagged, and newTargetProtoE does the reading for them.
+	// A derived constructor creates no object, and so reads nothing: that is its
+	// parent's step.
+	proto, perr := tEmpty, (*ThrowError)(nil)
+	if cl := o.clPtr; !o.flags.lateNewTargetProto && (cl == nil || !cl.fn.isDerivedCtor) {
+		var p Value
+		p, perr = rt.getField(newTarget, "prototype")
+		proto = mknull()
+		if perr == nil && p.IsObjectType() {
+			proto = p
+		}
+		if perr != nil && o.native == nil {
+			return mkundef(), perr
+		}
 	}
 	// OrdinaryCreateFromConstructor: an ordinary [[Construct]] whose
 	// newTarget.prototype is not an object (`F.prototype = 1`) gives the instance
 	// %Object.prototype%, not a null prototype. (pendingNewTargetProto keeps the raw
 	// result so a native constructor still falls back to its own intrinsic default.)
 	thisProto := proto
-	if !thisProto.IsObjectType() {
+	if proto == tEmpty {
+		thisProto = rt.objectProto // a placeholder: these make their own object
+	} else if !thisProto.IsObjectType() {
 		// GetPrototypeFromConstructor falls back to the constructor's realm's
 		// intrinsic — and GetFunctionRealm throws for a revoked Proxy.
 		if rerr := rt.checkFunctionRealm(newTarget); rerr != nil {
@@ -518,6 +566,7 @@ func (rt *Runtime) constructWithTarget(fnVal Value, args []Value, newTarget Valu
 	// what the general path is about to read, pendingNewTarget included.
 	ret, e, ok := rt.jitCallCompiled(fnVal, thisObj, args)
 	if !ok {
+		rt.constructCall = true
 		ret, e = rt.callValue(fnVal, thisObj, args)
 	}
 	rt.pendingNewTarget = mkundef()
@@ -629,6 +678,12 @@ func (rt *Runtime) callValue(fnVal, thisVal Value, args []Value) (Value, *ThrowE
 	}
 	if o.realm != rt.realmIdx {
 		return rt.callCrossRealm(o.realm, fnVal, thisVal, args)
+	}
+	if !rt.pendingNewTarget.IsUndefined() {
+		if !rt.constructCall {
+			return rt.callFromConstructor(fnVal, thisVal, args)
+		}
+		rt.constructCall = false
 	}
 	if o.native != nil {
 		rt.frameDepth++

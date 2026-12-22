@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/robomotionio/goant/internal/regexpjs"
+	"github.com/robomotionio/goant/internal/unicase"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
@@ -46,9 +47,9 @@ func jsToUpperCase(b []byte) []byte {
 		return out
 	}
 	if utf8.Valid(b) {
-		return []byte(cases.Upper(language.Und).String(string(b)))
+		return []byte(unicase.PatchUpper(cases.Upper(language.Und).String(string(b))))
 	}
-	return wtf8Case(b, unicode.ToUpper)
+	return wtf8Case(b, unicase.ToUpper)
 }
 
 // wtf8Case applies the simple case mapping f to every code point in b, copying
@@ -94,12 +95,13 @@ func jsToLowerCase(b []byte) []byte {
 
 func jsToLowerCaseSlow(b []byte) string {
 	if !utf8.Valid(b) {
-		return string(wtf8Case(b, unicode.ToLower))
+		return string(wtf8Case(b, unicase.ToLower))
 	}
 	s := string(b)
-	lower := cases.Lower(language.Und)
+	c := cases.Lower(language.Und)
+	lower := func(s string) string { return unicase.PatchLower(c.String(s)) }
 	if !strings.ContainsRune(s, 'Σ') {
-		return lower.String(s)
+		return lower(s)
 	}
 	// Σ is decided here rather than by the general mapping: Final_Sigma is a
 	// CONTEXT condition, and the one place the default (language-independent)
@@ -112,7 +114,7 @@ func jsToLowerCaseSlow(b []byte) string {
 		if r != 'Σ' {
 			continue
 		}
-		out.WriteString(lower.String(string(rs[start:i])))
+		out.WriteString(lower(string(rs[start:i])))
 		if finalSigma(rs, i) {
 			out.WriteRune('ς')
 		} else {
@@ -120,7 +122,7 @@ func jsToLowerCaseSlow(b []byte) string {
 		}
 		start = i + 1
 	}
-	out.WriteString(lower.String(string(rs[start:])))
+	out.WriteString(lower(string(rs[start:])))
 	return out.String()
 }
 

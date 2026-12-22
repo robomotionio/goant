@@ -372,6 +372,10 @@ type Runtime struct {
 	// super() call (an ordinary call) can propagate it to the parent ctor.
 	pendingNewTarget Value
 	activeNewTarget  Value
+	// constructCall says the call about to be made is the [[Construct]] that set
+	// pendingNewTarget, and not one that constructor is making. See
+	// callFromConstructor.
+	constructCall bool
 
 	// callerVarObj / callerWithStack carry the dynamic scope of the frame that is
 	// running a direct eval: the caller's variable object (where the eval's `var`

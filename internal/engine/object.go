@@ -40,6 +40,9 @@ type objFlags struct {
 	// no cache depends on carries no flag and pays nothing. Set by
 	// icProtoHolder, never cleared — a prototype stays one.
 	usedAsProto bool
+	// lateNewTargetProto marks a built-in constructor that reads
+	// new.target.prototype itself, through newTargetProtoE.
+	lateNewTargetProto bool
 }
 
 // extraSlot is one internal slot entry (ant ant_extra_slot_t).

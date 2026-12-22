@@ -54,6 +54,7 @@ type evalScope struct {
 	// (non-arrow, for new.target/arguments) function code permits them.
 	newTargetAllowed bool
 	superAllowed     bool
+	superCallAllowed bool // super(), which needs a derived constructor
 	argumentsAllowed bool
 
 	// strict is the CALLER's strictness, fixed when the call site was compiled.
@@ -251,15 +252,29 @@ func (c *compiler) captureEvalScope() *evalScope {
 	// class-super bindings. These are refined as later commits thread the context.
 	sc.inFunction = !c.isScript
 	sc.strict = c.fn.isStrict
-	sc.newTargetAllowed = !c.isScript && !c.fn.isArrow
+	sc.newTargetAllowed = c.newTargetAvailable()
 	sc.argumentsAllowed = !c.isScript && !c.fn.isArrow
 	sc.superAllowed = c.superAvailable()
+	sc.superCallAllowed = c.inDerivedCtor()
+	// `this`, new.target and the running class are lexical to an arrow and to
+	// eval code alike, and a derived constructor's `this` is not even settled yet:
+	// super() may be what this eval is for. So they are borrowed as bindings when
+	// they are bindings here, rather than handed over as values.
+	for _, name := range []string{"*this*", "*newtarget*", "*classctor*"} {
+		if name == "*classctor*" && !sc.superCallAllowed {
+			continue
+		}
+		if slot := c.resolveLocal(name); slot >= 0 {
+			sc.bindings = append(sc.bindings, evalBinding{name: name, kind: evalBindLocal, slot: slot})
+		} else if uv := c.resolveUpvalue(name); uv >= 0 {
+			sc.bindings = append(sc.bindings, evalBinding{name: name, kind: evalBindUpval, slot: uv})
+		}
+	}
 	if sc.superAllowed {
 		// The eval body may reference super. An object-literal method captures its
 		// [[HomeObject]] only when its own body reads super (usesSuper → OpSetHomeObj);
 		// a super buried in an eval string is invisible to that check, so mark the
-		// enclosing method now to force the home capture. (Class elements resolve
-		// super via captured *superproto*/*this* bindings, handled separately.)
+		// enclosing method now to force the home capture.
 		for e := c; e != nil; e = e.enclosing {
 			if e.fn == nil || e.fn.isArrow {
 				continue
@@ -291,6 +306,23 @@ func (c *compiler) captureEvalScope() *evalScope {
 		sc.privateEnvs = append(sc.privateEnvs, chain[i].classPrivateEnvs...)
 	}
 	return sc
+}
+
+// newTargetAvailable reports whether new.target means something here: inside a
+// non-arrow function, or eval code run by one, looking out through arrows.
+func (c *compiler) newTargetAvailable() bool {
+	for e := c; e != nil; e = e.enclosing {
+		if e.borrowed != nil {
+			return e.borrowed.newTargetAllowed
+		}
+		if e.isScript {
+			return false
+		}
+		if e.fn == nil || !e.fn.isArrow {
+			return true
+		}
+	}
+	return false
 }
 
 // inClassFieldInitContext reports whether the eval call site's nearest non-arrow
@@ -571,9 +603,19 @@ func (rt *Runtime) compileDirectEvalBody(prog *Node, filename, source string, sc
 	c.emit(OpUndef)
 	c.emitOpU16(OpPutLocal, uint16(c.completionSlot))
 
-	thisSlot := c.addLocal("*this*", false)
-	c.emit(OpThis)
-	c.emitOpU16(OpPutLocal, uint16(thisSlot))
+	if c.resolveBorrowed("*this*") < 0 {
+		thisSlot := c.addLocal("*this*", false)
+		c.emit(OpThis)
+		c.emitOpU16(OpPutLocal, uint16(thisSlot))
+	}
+
+	// Likewise new.target, which an arrow in the eval code takes from here.
+	if sc.newTargetAllowed && c.resolveBorrowed("*newtarget*") < 0 {
+		slot := c.addLocal("*newtarget*", false)
+		c.emit(OpSpecialObj)
+		c.emitByte(2)
+		c.emitOpU16(OpPutLocal, uint16(slot))
+	}
 
 	// Hoist the eval body's var/function names so a reference before the
 	// declaration reads undefined rather than throwing. A name that already exists

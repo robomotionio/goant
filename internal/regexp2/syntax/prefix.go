@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
-	"unicode"
 	"unicode/utf8"
+
+	"github.com/robomotionio/goant/internal/unicase"
 )
 
 type Prefix struct {
@@ -25,7 +26,7 @@ func getFirstCharsPrefix(tree *RegexTree) *Prefix {
 	if fc == nil || fc.nullable || fc.cc.IsEmpty() {
 		return nil
 	}
-	fcSet := fc.getFirstChars()
+	fcSet := fc.getFirstChars(CanonFor(tree.options))
 	return &Prefix{PrefixSet: fcSet, CaseInsensitive: fc.caseInsensitive}
 }
 
@@ -289,7 +290,7 @@ func newRegexFc(ch rune, not, nullable, caseInsensitive bool) regexFc {
 		if ch > 0 {
 			r.cc.addRange('\x00', ch-1)
 		}
-		if ch < 0xFFFF {
+		if ch < utf8.MaxRune {
 			r.cc.addRange(ch+1, utf8.MaxRune)
 		}
 	} else {
@@ -298,9 +299,9 @@ func newRegexFc(ch rune, not, nullable, caseInsensitive bool) regexFc {
 	return r
 }
 
-func (r *regexFc) getFirstChars() CharSet {
+func (r *regexFc) getFirstChars(canon unicase.Canon) CharSet {
 	if r.caseInsensitive {
-		r.cc.addLowercase()
+		r.cc.addCanonical(canon)
 	}
 
 	return r.cc
@@ -425,24 +426,21 @@ type BmPrefix struct {
 	highASCII       rune
 	rightToLeft     bool
 	caseInsensitive bool
+	canon           unicase.Canon
 }
 
-func newBmPrefix(pattern []rune, caseInsensitive, rightToLeft bool) *BmPrefix {
+func newBmPrefix(pattern []rune, caseInsensitive, rightToLeft bool, canon unicase.Canon) *BmPrefix {
 
 	b := &BmPrefix{
 		rightToLeft:     rightToLeft,
 		caseInsensitive: caseInsensitive,
 		pattern:         pattern,
+		canon:           canon,
 	}
 
 	if caseInsensitive {
 		for i := 0; i < len(b.pattern); i++ {
-			// We do the ToLower character by character for consistency.  With surrogate chars, doing
-			// a ToLower on the entire string could actually change the surrogate pair.  This is more correct
-			// linguistically, but since Regex doesn't support surrogates, it's more important to be
-			// consistent.
-
-			b.pattern[i] = unicode.ToLower(b.pattern[i])
+			b.pattern[i] = b.canon(b.pattern[i])
 		}
 	}
 
@@ -670,7 +668,7 @@ func (b *BmPrefix) Scan(text []rune, index, beglimit, endlimit int) int {
 		chTest = text[test]
 
 		if b.caseInsensitive {
-			chTest = unicode.ToLower(chTest)
+			chTest = b.canon(chTest)
 		}
 
 		if chTest != chMatch {
@@ -707,7 +705,7 @@ func (b *BmPrefix) Scan(text []rune, index, beglimit, endlimit int) int {
 				chTest = text[test2]
 
 				if b.caseInsensitive {
-					chTest = unicode.ToLower(chTest)
+					chTest = b.canon(chTest)
 				}
 
 				if chTest != b.pattern[match] {
@@ -767,8 +765,7 @@ func (b *BmPrefix) matchPattern(text []rune, index int) bool {
 
 	if b.caseInsensitive {
 		for i := 0; i < len(b.pattern); i++ {
-			//Debug.Assert(textinfo.ToLower(_pattern[i]) == _pattern[i], "pattern should be converted to lower case in constructor!");
-			if unicode.ToLower(text[index+i]) != b.pattern[i] {
+			if b.canon(text[index+i]) != b.pattern[i] {
 				return false
 			}
 		}

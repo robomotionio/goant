@@ -750,6 +750,15 @@ running:
 			push(arr)
 			ip++
 		case OpIterCall:
+			if code[ip+1] == 1 {
+				// The other half of the protocol: what next() returned, checked.
+				if !peek().IsObjectLike() {
+					thrown = rt.typeError("iterator result is not an object")
+					goto unwind
+				}
+				ip += 2
+				continue
+			}
 			// Pop the source, push its (live) sync iterator. The lazy for-of loop
 			// drives it with iter.next() and closes it on break.
 			it, e := rt.getSyncIterator(pop())
@@ -1017,6 +1026,9 @@ running:
 			push(a)
 			push(obj)
 			push(a)
+			ip++
+		case OpSwap:
+			stack[sp-1], stack[sp-2] = stack[sp-2], stack[sp-1]
 			ip++
 		case OpSwapUnder:
 			// a b c -> b a c (swap the two values UNDER the top one)
@@ -1557,10 +1569,18 @@ running:
 				rt.setMethodHome(stack[sp-1], stack[sp-2])
 			}
 			ip++
+		case OpGetProto:
+			p, e := rt.getPrototypeOfValue(pop())
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			push(p)
+			ip++
 		case OpGetSuper:
 			// Push the [[Prototype]] of the current object-literal method's
 			// HomeObject — the base for a super-property lookup outside a class.
-			var base Value
+			base := mknull()
 			if cl != nil && cl.home.IsObjectType() {
 				p, e := rt.getPrototypeOfValue(cl.home)
 				if e != nil {
@@ -2386,17 +2406,8 @@ running:
 			// is [[Construct]]ed with the derived class's new.target, and the result
 			// becomes `this` (the compiler stores it into *this*).
 			argsArr := pop()
-			// GetSuperConstructor: the [[Prototype]] of the running constructor. A
-			// class constructor is never a proxy, so reading it here — after
-			// ArgumentListEvaluation, which the spec performs first — is not
-			// observable, and the IsConstructor check that follows is in order.
-			classCtor := pop()
+			superctor := pop()
 			superNewTarget := pop()
-			superctor, sce := rt.getPrototypeOfValue(classCtor)
-			if sce != nil {
-				thrown = sce
-				goto unwind
-			}
 			if !rt.isConstructorValue(superctor) {
 				thrown = rt.typeError("Super constructor is not a constructor")
 				goto unwind

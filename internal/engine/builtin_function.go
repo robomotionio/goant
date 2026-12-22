@@ -180,6 +180,7 @@ func (rt *Runtime) initFunctionBuiltin() {
 	// global scope and return the resulting function (ant dynamic Function).
 	ctor := rt.newNativeFunc("Function", 1, rt.dynamicFunctionCtor("function", rt.functionProto))
 	cobj := rt.objPtr(ctor)
+	cobj.flags.lateNewTargetProto = true
 	cobj.defineOwn("prototype", rt.functionProto, 0)
 	proto.defineOwn("constructor", ctor, attrWritable|attrConfigurable)
 	rt.defGlobal("Function", ctor)
@@ -198,6 +199,7 @@ func (rt *Runtime) initFunctionFamily() {
 		fo := rt.objPtr(fc)
 		fo.proto = ctorV // %GeneratorFunction% extends Function
 		fo.flags.isConstructor = true
+		fo.flags.lateNewTargetProto = true
 		fo.defineOwn("prototype", famProto, 0)
 		fo.defineOwn("name", rt.newString(name), attrConfigurable)
 		rt.objPtr(famProto).defineOwn("constructor", fc, attrConfigurable)
@@ -214,9 +216,6 @@ func (rt *Runtime) initFunctionFamily() {
 // when new.target is absent.
 func (rt *Runtime) dynamicFunctionCtor(keyword string, defaultProto Value) nativeFunc {
 	return func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		// Capture new.target's prototype now: compiling/executing the body below
-		// runs a frame that clears pendingNewTarget.
-		resultProto := rt.newTargetProto(defaultProto)
 		var params []string
 		body := ""
 		if len(args) > 0 {
@@ -233,9 +232,6 @@ func (rt *Runtime) dynamicFunctionCtor(keyword string, defaultProto Value) nativ
 			}
 			body = rt.strGo(bs)
 		}
-		// Compile in the global scope and capture the function via a temporary
-		// global binding (the script completion value drops function-expression
-		// statements, so we read the binding back instead).
 		// CreateDynamicFunction parses the parameter text on its own goal symbol,
 		// before the function's source text is assembled — so a construct that is
 		// only legal because of where the assembled text happens to place it (an
@@ -243,26 +239,30 @@ func (rt *Runtime) dynamicFunctionCtor(keyword string, defaultProto Value) nativ
 		if perr := ParseFunctionParameters(keyword, strings.Join(params, ",")); perr != nil {
 			return mkundef(), &ThrowError{Value: rt.makeError(rt.errors.syntaxProto, "SyntaxError", perr.Error()), rt: rt}
 		}
-		const tmp = "__goant_Function__"
-		src := "globalThis." + tmp + " = (" + keyword + " anonymous(" + strings.Join(params, ",") + "\n) {\n" + body + "\n});"
+		src := "(" + keyword + " anonymous(" + strings.Join(params, ",") + "\n) {\n" + body + "\n})"
 		prog, perr := Parse("<anonymous>", src)
 		if perr != nil {
 			return mkundef(), &ThrowError{Value: rt.makeError(rt.errors.syntaxProto, "SyntaxError", perr.Error()), rt: rt}
+		}
+		// It is named "anonymous" and has no binding of that name: this is not a
+		// named function expression, only written like one.
+		fnNode := prog.Args[0]
+		fnNode.Flags |= fnInferredName
+		// GetPrototypeFromConstructor, once the text is known to be good.
+		resultProto, e := rt.newTargetProtoE(defaultProto)
+		if e != nil {
+			return mkundef(), e
 		}
 		fn, cerr := rt.Compile(prog, "<anonymous>", src)
 		if cerr != nil {
 			return mkundef(), &ThrowError{Value: rt.makeError(rt.errors.syntaxProto, "SyntaxError", cerr.Error()), rt: rt}
 		}
-		if _, xerr := rt.execute(fn); xerr != nil {
-			if te, ok := xerr.(*ThrowError); ok {
-				return mkundef(), te
-			}
-			return mkundef(), rt.typeError(xerr.Error())
-		}
-		v, _ := rt.getField(rt.global, tmp)
-		rt.objPtr(rt.global).deleteOwn(tmp)
-		if o := rt.objPtr(v); o != nil { // honor new.target (subclassing)
-			o.proto = resultProto
+		// The script is one closure over nothing, so it is created directly
+		// rather than by running the script: there is no completion value to read
+		// it back from.
+		v := rt.newFunction(fn.childFuncs[0], nil)
+		if resultProto.IsObjectType() {
+			rt.objPtr(v).proto = resultProto
 		}
 		return v, nil
 	}

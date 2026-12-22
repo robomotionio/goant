@@ -8,14 +8,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/robomotionio/goant/internal/regexp2/syntax"
+	"github.com/robomotionio/goant/internal/unicase"
 )
 
 type runner struct {
 	re   *Regexp
 	code *syntax.Code
+
+	canon unicase.Canon // what case-insensitive characters are compared as
 
 	runtextstart int // starting point for search
 
@@ -279,6 +281,19 @@ func (r *runner) execute() error {
 				r.uncapture()
 			}
 
+			break
+
+		case syntax.Resetcap:
+			if c := r.operand(0); r.runmatch.isMatched(c) {
+				r.crawl(c)
+				r.runmatch.unmatch(c)
+				r.trackPush()
+			}
+			r.advance(1)
+			continue
+
+		case syntax.Resetcap | syntax.Back:
+			r.uncapture()
 			break
 
 		case syntax.Branchmark:
@@ -1199,9 +1214,20 @@ func (r *runner) forwardcharnext() rune {
 	}
 
 	if r.caseInsensitive {
-		return unicode.ToLower(ch)
+		return r.fold(ch)
 	}
 	return ch
+}
+
+// fold is Canonicalize, with the ASCII half inline.
+func (r *runner) fold(ch rune) rune {
+	if ch < 0x80 {
+		if 'A' <= ch && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		return ch
+	}
+	return r.canon(ch)
 }
 
 func (r *runner) runematch(str []rune) bool {
@@ -1234,7 +1260,7 @@ func (r *runner) runematch(str []rune) bool {
 		for c != 0 {
 			c--
 			pos--
-			if str[c] != unicode.ToLower(r.runtext[pos]) {
+			if str[c] != r.fold(r.runtext[pos]) {
 				return false
 			}
 		}
@@ -1285,7 +1311,7 @@ func (r *runner) refmatch(index, len int) bool {
 			cmpos--
 			pos--
 
-			if unicode.ToLower(r.runtext[cmpos]) != unicode.ToLower(r.runtext[pos]) {
+			if r.fold(r.runtext[cmpos]) != r.fold(r.runtext[pos]) {
 				return false
 			}
 		}
@@ -1636,8 +1662,9 @@ func (re *Regexp) getRunner() *runner {
 	}
 	re.muRun.Unlock()
 	z := &runner{
-		re:   re,
-		code: re.code,
+		re:    re,
+		code:  re.code,
+		canon: syntax.CanonFor(syntax.RegexOptions(re.options)),
 	}
 	return z
 }

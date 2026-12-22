@@ -7,6 +7,8 @@ import (
 	"sort"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/robomotionio/goant/internal/unicase"
 )
 
 // CharSet combines start-end rune ranges and unicode categories representing a set of characters
@@ -346,23 +348,12 @@ func IsWordChar(r rune) bool {
 	//return 'A' <= r && r <= 'Z' || 'a' <= r && r <= 'z' || '0' <= r && r <= '9' || r == '_'
 }
 
-// ecmaWordCats are the categories an ECMAScript word character belongs to,
-// resolved once. Reaching them through unicode.Categories put four map lookups
-// on the matcher's inner loop, which is where \b and \w land.
-var ecmaWordCats = []*unicode.RangeTable{
-	unicode.Categories["L"], unicode.Categories["Mn"],
-	unicode.Categories["Nd"], unicode.Categories["Pc"],
-}
-
+// IsECMAWordChar reports whether r is in ECMAScript's \w, which is what its \b
+// is defined over: ASCII letters, digits and the underscore. (The two characters
+// `iu` adds are spelled out by the translation in internal/regexpjs.)
 func IsECMAWordChar(r rune) bool {
-	// Below U+0080 the four categories contain exactly these: L covers the
-	// letters, Nd the digits, Pc the underscore, and Mn nothing at all. Almost
-	// every character a \b or \w is tested against is one of them.
-	if r < 0x80 {
-		return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' ||
-			'0' <= r && r <= '9' || r == '_'
-	}
-	return unicode.In(r, ecmaWordCats...)
+	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' ||
+		'0' <= r && r <= '9' || r == '_'
 }
 
 // SingletonChar will return the char from the first range without validation.
@@ -661,216 +652,24 @@ func (c *CharSet) canonicalize() {
 	}
 }
 
-// Adds to the class any lowercase versions of characters already
-// in the class. Used for case-insensitivity.
-func (c *CharSet) addLowercase() {
+// addCanonical adds the representatives of the characters already in the class,
+// which is what a case-insensitive match looks the subject's character up as.
+func (c *CharSet) addCanonical(canon unicase.Canon) {
 	if c.anything {
 		return
 	}
-	toAdd := []singleRange{}
+	add := map[rune]bool{}
 	for i := 0; i < len(c.ranges); i++ {
 		r := c.ranges[i]
 		if r.first == r.last {
-			lower := unicode.ToLower(r.first)
-			c.ranges[i] = singleRange{first: lower, last: lower}
+			ch := canon(r.first)
+			c.ranges[i] = singleRange{first: ch, last: ch}
 		} else {
-			toAdd = append(toAdd, r)
+			canon.AddCanon(r.first, r.last, func(ch rune) { add[ch] = true })
 		}
 	}
-
-	for _, r := range toAdd {
-		c.addLowercaseRange(r.first, r.last)
+	for ch := range add {
+		c.ranges = append(c.ranges, singleRange{first: ch, last: ch})
 	}
 	c.canonicalize()
-}
-
-/**************************************************************************
-    Let U be the set of Unicode character values and let L be the lowercase
-    function, mapping from U to U. To perform case insensitive matching of
-    character sets, we need to be able to map an interval I in U, say
-
-        I = [chMin, chMax] = { ch : chMin <= ch <= chMax }
-
-    to a set A such that A contains L(I) and A is contained in the union of
-    I and L(I).
-
-    The table below partitions U into intervals on which L is non-decreasing.
-    Thus, for any interval J = [a, b] contained in one of these intervals,
-    L(J) is contained in [L(a), L(b)].
-
-    It is also true that for any such J, [L(a), L(b)] is contained in the
-    union of J and L(J). This does not follow from L being non-decreasing on
-    these intervals. It follows from the nature of the L on each interval.
-    On each interval, L has one of the following forms:
-
-        (1) L(ch) = constant            (LowercaseSet)
-        (2) L(ch) = ch + offset         (LowercaseAdd)
-        (3) L(ch) = ch | 1              (LowercaseBor)
-        (4) L(ch) = ch + (ch & 1)       (LowercaseBad)
-
-    It is easy to verify that for any of these forms [L(a), L(b)] is
-    contained in the union of [a, b] and L([a, b]).
-***************************************************************************/
-
-const (
-	LowercaseSet = 0 // Set to arg.
-	LowercaseAdd = 1 // Add arg.
-	LowercaseBor = 2 // Bitwise or with 1.
-	LowercaseBad = 3 // Bitwise and with 1 and add original.
-)
-
-type lcMap struct {
-	chMin, chMax rune
-	op, data     int32
-}
-
-var lcTable = []lcMap{
-	lcMap{'\u0041', '\u005A', LowercaseAdd, 32},
-	lcMap{'\u00C0', '\u00DE', LowercaseAdd, 32},
-	lcMap{'\u0100', '\u012E', LowercaseBor, 0},
-	lcMap{'\u0130', '\u0130', LowercaseSet, 0x0069},
-	lcMap{'\u0132', '\u0136', LowercaseBor, 0},
-	lcMap{'\u0139', '\u0147', LowercaseBad, 0},
-	lcMap{'\u014A', '\u0176', LowercaseBor, 0},
-	lcMap{'\u0178', '\u0178', LowercaseSet, 0x00FF},
-	lcMap{'\u0179', '\u017D', LowercaseBad, 0},
-	lcMap{'\u0181', '\u0181', LowercaseSet, 0x0253},
-	lcMap{'\u0182', '\u0184', LowercaseBor, 0},
-	lcMap{'\u0186', '\u0186', LowercaseSet, 0x0254},
-	lcMap{'\u0187', '\u0187', LowercaseSet, 0x0188},
-	lcMap{'\u0189', '\u018A', LowercaseAdd, 205},
-	lcMap{'\u018B', '\u018B', LowercaseSet, 0x018C},
-	lcMap{'\u018E', '\u018E', LowercaseSet, 0x01DD},
-	lcMap{'\u018F', '\u018F', LowercaseSet, 0x0259},
-	lcMap{'\u0190', '\u0190', LowercaseSet, 0x025B},
-	lcMap{'\u0191', '\u0191', LowercaseSet, 0x0192},
-	lcMap{'\u0193', '\u0193', LowercaseSet, 0x0260},
-	lcMap{'\u0194', '\u0194', LowercaseSet, 0x0263},
-	lcMap{'\u0196', '\u0196', LowercaseSet, 0x0269},
-	lcMap{'\u0197', '\u0197', LowercaseSet, 0x0268},
-	lcMap{'\u0198', '\u0198', LowercaseSet, 0x0199},
-	lcMap{'\u019C', '\u019C', LowercaseSet, 0x026F},
-	lcMap{'\u019D', '\u019D', LowercaseSet, 0x0272},
-	lcMap{'\u019F', '\u019F', LowercaseSet, 0x0275},
-	lcMap{'\u01A0', '\u01A4', LowercaseBor, 0},
-	lcMap{'\u01A7', '\u01A7', LowercaseSet, 0x01A8},
-	lcMap{'\u01A9', '\u01A9', LowercaseSet, 0x0283},
-	lcMap{'\u01AC', '\u01AC', LowercaseSet, 0x01AD},
-	lcMap{'\u01AE', '\u01AE', LowercaseSet, 0x0288},
-	lcMap{'\u01AF', '\u01AF', LowercaseSet, 0x01B0},
-	lcMap{'\u01B1', '\u01B2', LowercaseAdd, 217},
-	lcMap{'\u01B3', '\u01B5', LowercaseBad, 0},
-	lcMap{'\u01B7', '\u01B7', LowercaseSet, 0x0292},
-	lcMap{'\u01B8', '\u01B8', LowercaseSet, 0x01B9},
-	lcMap{'\u01BC', '\u01BC', LowercaseSet, 0x01BD},
-	lcMap{'\u01C4', '\u01C5', LowercaseSet, 0x01C6},
-	lcMap{'\u01C7', '\u01C8', LowercaseSet, 0x01C9},
-	lcMap{'\u01CA', '\u01CB', LowercaseSet, 0x01CC},
-	lcMap{'\u01CD', '\u01DB', LowercaseBad, 0},
-	lcMap{'\u01DE', '\u01EE', LowercaseBor, 0},
-	lcMap{'\u01F1', '\u01F2', LowercaseSet, 0x01F3},
-	lcMap{'\u01F4', '\u01F4', LowercaseSet, 0x01F5},
-	lcMap{'\u01FA', '\u0216', LowercaseBor, 0},
-	lcMap{'\u0386', '\u0386', LowercaseSet, 0x03AC},
-	lcMap{'\u0388', '\u038A', LowercaseAdd, 37},
-	lcMap{'\u038C', '\u038C', LowercaseSet, 0x03CC},
-	lcMap{'\u038E', '\u038F', LowercaseAdd, 63},
-	lcMap{'\u0391', '\u03AB', LowercaseAdd, 32},
-	lcMap{'\u03E2', '\u03EE', LowercaseBor, 0},
-	lcMap{'\u0401', '\u040F', LowercaseAdd, 80},
-	lcMap{'\u0410', '\u042F', LowercaseAdd, 32},
-	lcMap{'\u0460', '\u0480', LowercaseBor, 0},
-	lcMap{'\u0490', '\u04BE', LowercaseBor, 0},
-	lcMap{'\u04C1', '\u04C3', LowercaseBad, 0},
-	lcMap{'\u04C7', '\u04C7', LowercaseSet, 0x04C8},
-	lcMap{'\u04CB', '\u04CB', LowercaseSet, 0x04CC},
-	lcMap{'\u04D0', '\u04EA', LowercaseBor, 0},
-	lcMap{'\u04EE', '\u04F4', LowercaseBor, 0},
-	lcMap{'\u04F8', '\u04F8', LowercaseSet, 0x04F9},
-	lcMap{'\u0531', '\u0556', LowercaseAdd, 48},
-	lcMap{'\u10A0', '\u10C5', LowercaseAdd, 48},
-	lcMap{'\u1E00', '\u1EF8', LowercaseBor, 0},
-	lcMap{'\u1F08', '\u1F0F', LowercaseAdd, -8},
-	lcMap{'\u1F18', '\u1F1F', LowercaseAdd, -8},
-	lcMap{'\u1F28', '\u1F2F', LowercaseAdd, -8},
-	lcMap{'\u1F38', '\u1F3F', LowercaseAdd, -8},
-	lcMap{'\u1F48', '\u1F4D', LowercaseAdd, -8},
-	lcMap{'\u1F59', '\u1F59', LowercaseSet, 0x1F51},
-	lcMap{'\u1F5B', '\u1F5B', LowercaseSet, 0x1F53},
-	lcMap{'\u1F5D', '\u1F5D', LowercaseSet, 0x1F55},
-	lcMap{'\u1F5F', '\u1F5F', LowercaseSet, 0x1F57},
-	lcMap{'\u1F68', '\u1F6F', LowercaseAdd, -8},
-	lcMap{'\u1F88', '\u1F8F', LowercaseAdd, -8},
-	lcMap{'\u1F98', '\u1F9F', LowercaseAdd, -8},
-	lcMap{'\u1FA8', '\u1FAF', LowercaseAdd, -8},
-	lcMap{'\u1FB8', '\u1FB9', LowercaseAdd, -8},
-	lcMap{'\u1FBA', '\u1FBB', LowercaseAdd, -74},
-	lcMap{'\u1FBC', '\u1FBC', LowercaseSet, 0x1FB3},
-	lcMap{'\u1FC8', '\u1FCB', LowercaseAdd, -86},
-	lcMap{'\u1FCC', '\u1FCC', LowercaseSet, 0x1FC3},
-	lcMap{'\u1FD8', '\u1FD9', LowercaseAdd, -8},
-	lcMap{'\u1FDA', '\u1FDB', LowercaseAdd, -100},
-	lcMap{'\u1FE8', '\u1FE9', LowercaseAdd, -8},
-	lcMap{'\u1FEA', '\u1FEB', LowercaseAdd, -112},
-	lcMap{'\u1FEC', '\u1FEC', LowercaseSet, 0x1FE5},
-	lcMap{'\u1FF8', '\u1FF9', LowercaseAdd, -128},
-	lcMap{'\u1FFA', '\u1FFB', LowercaseAdd, -126},
-	lcMap{'\u1FFC', '\u1FFC', LowercaseSet, 0x1FF3},
-	lcMap{'\u2160', '\u216F', LowercaseAdd, 16},
-	lcMap{'\u24B6', '\u24D0', LowercaseAdd, 26},
-	lcMap{'\uFF21', '\uFF3A', LowercaseAdd, 32},
-}
-
-func (c *CharSet) addLowercaseRange(chMin, chMax rune) {
-	var i, iMax, iMid int
-	var chMinT, chMaxT rune
-	var lc lcMap
-
-	for i, iMax = 0, len(lcTable); i < iMax; {
-		iMid = (i + iMax) / 2
-		if lcTable[iMid].chMax < chMin {
-			i = iMid + 1
-		} else {
-			iMax = iMid
-		}
-	}
-
-	for ; i < len(lcTable); i++ {
-		lc = lcTable[i]
-		if lc.chMin > chMax {
-			return
-		}
-		chMinT = lc.chMin
-		if chMinT < chMin {
-			chMinT = chMin
-		}
-
-		chMaxT = lc.chMax
-		if chMaxT > chMax {
-			chMaxT = chMax
-		}
-
-		switch lc.op {
-		case LowercaseSet:
-			chMinT = rune(lc.data)
-			chMaxT = rune(lc.data)
-			break
-		case LowercaseAdd:
-			chMinT += lc.data
-			chMaxT += lc.data
-			break
-		case LowercaseBor:
-			chMinT |= 1
-			chMaxT |= 1
-			break
-		case LowercaseBad:
-			chMinT += (chMinT & 1)
-			chMaxT += (chMaxT & 1)
-			break
-		}
-
-		if chMinT < chMin || chMaxT > chMax {
-			c.addRange(chMinT, chMaxT)
-		}
-	}
 }

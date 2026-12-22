@@ -350,6 +350,10 @@ const (
 	scanDirectEval             // a syntactic `eval(…)` call
 
 	scanAll = scanArguments | scanNewTarget | scanDirectEval
+
+	// scanInArrow is not a question but a note to the walk: this is the code of an
+	// arrow inside the function being asked about.
+	scanInArrow = 1 << 3
 )
 
 // scanCode walks a subtree once and reports which of the three it contains.
@@ -369,7 +373,7 @@ const (
 // want is what the caller still cares about; the result is a subset of it, and
 // the walk stops as soon as it has found all of it.
 func scanCode(n *Node, want int) int {
-	if n == nil || want == 0 {
+	if n == nil || want&scanAll == 0 {
 		return 0
 	}
 	found := 0
@@ -386,6 +390,12 @@ func scanCode(n *Node, want int) int {
 		// object allocation per call to a function that never uses it.
 		if l := n.Left; l != nil && l.Kind == NIdent && l.Str == "eval" {
 			found = want & scanDirectEval
+			if want&scanInArrow != 0 {
+				// The string may mention what an arrow takes from the function around
+				// it, which has to have been bound there for the eval to borrow. (In
+				// the function's own code the eval is handed the frame's.)
+				found |= want & (scanNewTarget | scanArguments)
+			}
 		}
 	case NFunc:
 		if n.Flags&fnArrow == 0 {
@@ -399,18 +409,18 @@ func scanCode(n *Node, want int) int {
 			}
 			return 0
 		}
-		want &^= scanDirectEval
+		want = want&^scanDirectEval | scanInArrow
 	case NClass:
 		want &^= scanDirectEval
 	}
-	if want &^= found; want == 0 {
+	if want &^= found; want&scanAll == 0 {
 		return found
 	}
 	for _, c := range []*Node{n.Left, n.Right, n.Cond, n.Body,
 		n.Init, n.Update, n.CatchParam, n.CatchBody, n.FinallyBody} {
 		if f := scanCode(c, want); f != 0 {
 			found |= f
-			if want &^= f; want == 0 {
+			if want &^= f; want&scanAll == 0 {
 				return found
 			}
 		}
@@ -418,7 +428,7 @@ func scanCode(n *Node, want int) int {
 	for _, a := range n.Args {
 		if f := scanCode(a, want); f != 0 {
 			found |= f
-			if want &^= f; want == 0 {
+			if want &^= f; want&scanAll == 0 {
 				return found
 			}
 		}
@@ -434,14 +444,14 @@ func scanFunc(n *Node) {
 	found := scanCode(n.Body, scanAll)
 	for _, p := range n.Args {
 		want := scanAll &^ found
-		if want&(scanArguments|scanDirectEval) == 0 {
+		if want == 0 {
 			break
 		}
 		// A parameter default is evaluated after the arguments object exists, so
 		// `function (x = arguments[2])` needs one. A bare identifier parameter is
 		// a binding name rather than a reference — a parameter merely *named*
 		// `arguments` shadows the object instead of using it.
-		w := want & scanDirectEval
+		w := want & (scanDirectEval | scanNewTarget)
 		if p != nil && p.Kind != NIdent {
 			w |= want & scanArguments
 		}

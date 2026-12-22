@@ -138,13 +138,6 @@ type compiler struct {
 	fieldKeys        map[*Node]int
 	pendingFieldKeys map[*Node]int
 
-	// staticSuper marks a static method / static block / static field initializer:
-	// its home object is the constructor, so `super.x` reads from the parent
-	// constructor (*superctor*) rather than the parent prototype (*superproto*).
-	// pendingStaticSuper hands the flag from compileClass to the child compiler.
-	staticSuper        bool
-	pendingStaticSuper bool
-
 	// classPrivateEnvs is a stack of private-name sets (each including the leading
 	// '#') for the class bodies currently being compiled by this compiler — a
 	// stack because a nested class expression is compiled on the same compiler as
@@ -1620,6 +1613,20 @@ func binaryOpcode(t Token) (Opcode, bool) {
 // (delete of a variable) evaluate to true without effect in sloppy mode.
 func (c *compiler) compileDelete(n *Node) {
 	target := n.Right
+	if isSuperMember(target) {
+		// A Super Reference is evaluated — `this` first, then a computed key — and
+		// deleting it is then always a ReferenceError.
+		if c.emitSuperRef(target) {
+			c.emit(OpPop)
+			c.emit(OpPop)
+			c.emit(OpPop)
+			c.emit(OpThrowError)
+			c.emitU32(uint32(c.constant(c.rt.internString("Unsupported reference to 'super'"))))
+			c.emitByte(1) // ReferenceError
+			c.emit(OpTrue)
+		}
+		return
+	}
 	if target != nil && target.Kind == NMember {
 		c.compileExpr(target.Left)
 		if target.Flags&1 != 0 {
