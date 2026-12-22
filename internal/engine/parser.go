@@ -1104,12 +1104,8 @@ func (p *parser) parsePrimary() *Node {
 		fn := p.parseFunc()
 		fn.Flags |= fnFuncExpr
 		return fn
-	case TokClass:
-		classOff := uint32(p.toff())
-		p.consume()
-		cls := p.parseClass()
-		cls.SrcOff = classOff
-		return cls
+	case TokClass, TokAt:
+		return p.parseDecoratedClass(nil)
 	case TokAsync:
 		return p.parseAsyncPrimary()
 	case TokTemplate:
@@ -2648,6 +2644,88 @@ func (p *parser) parseFunc() *Node {
 	return fn
 }
 
+// parseDecorators parses a DecoratorList, or returns nil where there is none.
+//
+//	@a.b.c    @a.b(args)    @(any expression)
+//
+// The first two are deliberately not expressions in general: what follows a
+// decorator has to be recognizable as not belonging to it.
+func (p *parser) parseDecorators() *Node {
+	if p.next() != TokAt {
+		return nil
+	}
+	list := p.mk(NEmpty)
+	list.SrcOff = uint32(p.toff())
+	for p.next() == TokAt {
+		p.consume()
+		var d *Node
+		if p.next() == TokLParen {
+			d = p.parseParen()
+		} else {
+			if !isIdentLikeTok(p.tok()) && p.tok() != TokYield && p.tok() != TokAwait && p.tok() != TokErr {
+				p.unexpected()
+				return list
+			}
+			if p.tok() == TokAsync { // not the start of an async function here
+				d = p.mkIdentFromTok()
+				p.consume()
+			} else if d = p.parsePrimary(); d.Kind != NIdent {
+				p.unexpected()
+				return list
+			}
+			for p.next() == TokDot && !p.hasErr() {
+				d = p.parseMemberSuffix(d, TokDot)
+			}
+			if p.next() == TokLParen {
+				p.consume()
+				call := p.mk(NCall)
+				call.Left = d
+				restore := p.allowIn()
+				for p.next() != TokRParen && p.tok() != TokEOF && !p.hasErr() {
+					if p.tok() == TokRest {
+						p.consume()
+						sp := p.mk(NSpread)
+						sp.Right = p.parseAssign()
+						call.Args = append(call.Args, sp)
+					} else {
+						call.Args = append(call.Args, p.parseAssign())
+					}
+					if p.next() != TokComma {
+						break
+					}
+					p.consume()
+				}
+				restore()
+				p.expect(TokRParen)
+				d = call
+			}
+		}
+		if p.hasErr() {
+			return list
+		}
+		list.Args = append(list.Args, d)
+	}
+	return list
+}
+
+// parseDecoratedClass parses a class with the decorators before it, which the
+// caller may have read already.
+func (p *parser) parseDecoratedClass(decorators *Node) *Node {
+	off := uint32(p.toff())
+	if decorators == nil {
+		decorators = p.parseDecorators()
+	}
+	if p.next() != TokClass {
+		p.unexpected()
+		return p.mk(NEmpty)
+	}
+	p.consume()
+	cls := p.parseClass()
+	cls.SrcOff = off
+	cls.Init = decorators
+	return cls
+}
+
 func (p *parser) parseClass() *Node {
 	cls := p.mk(NClass)
 	if isIdentLikeTok(p.next()) && !(p.tlen() == 7 && p.tokStr() == "extends") {
@@ -2698,12 +2776,25 @@ func (p *parser) parseClass() *Node {
 			continue
 		}
 		var flags uint32
+		// A class body is strict, and that goes for its decorators.
+		savedDecStrict := p.lx.strict
+		p.lx.strict = true
+		decorators := p.parseDecorators()
+		p.lx.strict = savedDecStrict
+		if p.hasErr() {
+			return cls
+		}
+		p.next()
 		if p.tok() == TokStatic && p.la() != TokLParen && p.la() != TokAssign &&
 			p.la() != TokSemicolon && p.la() != TokRBrace {
 			flags |= fnStatic
 			p.consume()
 			p.next()
 			if p.tok() == TokLBrace {
+				if decorators != nil {
+					p.errorf("A class static block may not be decorated")
+					return cls
+				}
 				// A class static block is strict, has a meaningful new.target
 				// (undefined), and reserves `await`; `yield`/`return` are already
 				// disallowed (strict reserves yield; the block is not a function body
@@ -2734,18 +2825,29 @@ func (p *parser) parseClass() *Node {
 
 		method := p.mk(NMethod)
 		methodSrcOff := uint32(p.toff())
+		method.Init = decorators
 
-		if p.tok() == TokAsync && p.la() != TokLParen {
+		if p.tok() == TokIdentifier && p.tlen() == 8 && p.tokStr() == "accessor" {
+			switch la := p.la(); {
+			case la == TokLParen, la == TokAssign, la == TokSemicolon, la == TokRBrace, p.lookaheadCrossesLineTerminator():
+				// an element by that name
+			default:
+				flags |= fnAutoAccessor
+				p.consume()
+				p.next()
+			}
+		}
+		if p.tok() == TokAsync && p.la() != TokLParen && flags&fnAutoAccessor == 0 {
 			flags |= fnAsync
 			p.consume()
 			p.next()
 		}
-		if p.tok() == TokMul {
+		if p.tok() == TokMul && flags&fnAutoAccessor == 0 {
 			flags |= fnGenerator
 			p.consume()
 			p.next()
 		}
-		if p.tlen() == 3 && (p.tokStr() == "get" || p.tokStr() == "set") {
+		if flags&fnAutoAccessor == 0 && p.tlen() == 3 && (p.tokStr() == "get" || p.tokStr() == "set") {
 			la := p.la()
 			// `get`/`set` names an accessor only when a PropertyName follows. `(`, `=`,
 			// `;`, `}` make it a plain field/method name; `*` does too (an accessor is
@@ -2814,6 +2916,10 @@ func (p *parser) parseClass() *Node {
 				p.errorf("Class constructor may not be an accessor or async method")
 				return cls
 			}
+			if decorators != nil {
+				p.errorf("A class constructor may not be decorated")
+				return cls
+			}
 			if p.next() == TokLParen {
 				if sawCtor {
 					p.errorf("A class may only have one constructor")
@@ -2824,6 +2930,10 @@ func (p *parser) parseClass() *Node {
 		}
 
 		if p.next() == TokLParen {
+			if flags&fnAutoAccessor != 0 {
+				p.unexpected()
+				return cls
+			}
 			savedStrict := p.lx.strict
 			p.lx.strict = true
 			p.pendingAsync = flags&fnAsync != 0         // async method body gets an await context
@@ -3232,11 +3342,8 @@ func (p *parser) parseExportStmt() *Node {
 			p.exportDefaultDeclEnd()
 			return decl
 		}
-		if p.tok() == TokClass {
-			classOff := uint32(p.toff())
-			p.consume()
-			decl.Left = p.parseClass()
-			decl.Left.SrcOff = classOff
+		if p.tok() == TokClass || p.tok() == TokAt {
+			decl.Left = p.parseDecoratedClass(nil)
 			p.exportDefaultDeclEnd()
 			return decl
 		}
@@ -3269,12 +3376,9 @@ func (p *parser) parseExportStmt() *Node {
 		}
 		return decl
 	}
-	if p.tok() == TokClass {
+	if p.tok() == TokClass || p.tok() == TokAt {
 		decl.Flags |= exDecl
-		classOff := uint32(p.toff())
-		p.consume()
-		decl.Left = p.parseClass()
-		decl.Left.SrcOff = classOff
+		decl.Left = p.parseDecoratedClass(nil)
 		if decl.Left.Str == "" {
 			p.errorf("exported class declarations require a name")
 		}
@@ -3430,7 +3534,28 @@ func (p *parser) parseStmt() *Node {
 func (p *parser) parseStmtBody() *Node {
 	singleStmt := p.singleStmt
 	p.singleStmt = false
-	p.next()
+	if p.next() == TokAt {
+		off := uint32(p.toff())
+		decorators := p.parseDecorators()
+		if p.next() != TokExport {
+			cls := p.parseDecoratedClass(decorators)
+			cls.SrcOff = off
+			return cls
+		}
+		// `@dec export class C {}`
+		p.consume()
+		n := p.parseExportStmt()
+		cls := n.Left
+		if p.hasErr() || n.Kind != NExport || cls == nil || cls.Kind != NClass || cls.Flags&fnParen != 0 {
+			p.errorf("Decorators are only valid on a class")
+			return n
+		}
+		if cls.Init != nil {
+			p.errorf("Decorators may not appear both before and after 'export'")
+		}
+		cls.Init = decorators
+		return n
+	}
 
 	if p.tok() == TokUsing && p.usingBeginsDeclaration() {
 		if !p.usingAllowed {
@@ -3563,12 +3688,8 @@ func (p *parser) parseStmtBody() *Node {
 			p.errorf("Function statements require a function name")
 		}
 		return fn
-	case TokClass:
-		classOff := uint32(p.toff())
-		p.consume()
-		cls := p.parseClass()
-		cls.SrcOff = classOff
-		return cls
+	case TokClass, TokAt:
+		return p.parseDecoratedClass(nil)
 	case TokAsync:
 		la := p.la()
 		asyncOff := uint32(p.toff())

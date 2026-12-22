@@ -1619,6 +1619,17 @@ running:
 			}
 			push(base)
 			ip++
+		case OpDecorate:
+			pops, v, leaves, e := rt.decorate(code[ip+1], code[ip+2], stack[:sp], privEnv)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			sp -= pops
+			if leaves {
+				push(v)
+			}
+			ip += 3
 		case OpSetNameComp:
 			// [key, func] (unchanged): NamedEvaluation for an anonymous function or
 			// class in a computed property — set func.name from the property key
@@ -1646,11 +1657,11 @@ running:
 			entries := pop()
 			var completion Value
 			if op == OpUsingDisposeAsync {
-				completion = rt.disposeEntriesAsync(entries, mkundef())
+				completion = rt.disposeEntriesAsync(entries, tEmpty)
 			} else {
-				completion = rt.disposeEntries(entries, mkundef())
+				completion = rt.disposeEntries(entries, tEmpty)
 			}
-			if !completion.IsUndefined() {
+			if !completion.IsEmpty() { // undefined can be thrown too
 				thrown = &ThrowError{Value: completion, rt: rt}
 				goto unwind
 			}

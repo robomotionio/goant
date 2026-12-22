@@ -633,6 +633,8 @@ func (c *compiler) compileFunc(n *Node) {
 	child.classFields = c.pendingClassFields
 	child.classDerived = c.pendingClassDerived
 	child.fieldKeys = c.pendingFieldKeys
+	child.fieldDecor, child.accessorKeys = c.pendingFieldDecor, c.pendingAccessorKeys
+	c.pendingFieldDecor, c.pendingAccessorKeys = nil, nil
 	child.fn.isDerivedCtor = child.classDerived && child.fn.isClassCtor
 	c.pendingClassFields = nil
 	c.pendingClassDerived = false

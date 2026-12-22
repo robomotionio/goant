@@ -65,6 +65,7 @@ var singleCharTok = func() [128]Token {
 	t[':'] = TokColon
 	t['~'] = TokTilda
 	t['#'] = TokHash
+	t['@'] = TokAt
 	return t
 }()
 

@@ -149,6 +149,14 @@ type compiler struct {
 	fieldKeys        map[*Node]int
 	pendingFieldKeys map[*Node]int
 
+	// fieldDecor numbers the decorated fields among classFields, and is nil when
+	// no element of the class is decorated; accessorKeys gives the local holding
+	// the key of an auto-accessor whose name is computed, by its storage field.
+	fieldDecor          map[*Node]int
+	pendingFieldDecor   map[*Node]int
+	accessorKeys        map[*Node]string
+	pendingAccessorKeys map[*Node]string
+
 	// classPrivateEnvs is a stack of private-name sets (each including the leading
 	// '#') for the class bodies currently being compiled by this compiler — a
 	// stack because a nested class expression is compiled on the same compiler as

@@ -131,6 +131,11 @@ const (
 	fnCodeScanned   = 1 << 28
 	fnHasDirectEval = 1 << 31
 
+	// fnAutoAccessor marks a class element declared `accessor x`, which the
+	// compiler takes apart into a private field and the pair that reads and writes
+	// it (expandAutoAccessors).
+	fnAutoAccessor = 1 << 29
+
 	nodeEmptyParens = 1 << 27 // the `()` of an empty arrow parameter list, parsed as NUndef so it is distinguishable from a parameter actually named `undefined` // an identifier written with a Unicode escape, so it is not the terminal symbol it spells (`\u0061sync` is not `async`)
 )
 
@@ -166,7 +171,7 @@ type Node struct {
 	CatchBody   *Node
 	FinallyBody *Node
 
-	Init   *Node
+	Init   *Node // also a class's or class element's decorators, as the Args of an NEmpty
 	Update *Node
 
 	Line   uint32

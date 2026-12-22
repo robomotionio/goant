@@ -911,6 +911,11 @@ func (c *compiler) emitInstanceFieldInit() {
 		c.emitByte(flags | 8) // bit 3: function already homed at creation; skip setMethodHome
 		c.emit(OpPop)
 	}
+	if c.fieldDecor != nil {
+		loadThis()
+		c.emitScoped(decInstanceExtra)
+		c.emitDecorate(decRunExtra, 0)
+	}
 	// Pass 2: initialize fields in source order.
 	for _, m := range c.classFields {
 		if isInstancePrivateMethod(m) {
@@ -943,10 +948,12 @@ func (c *compiler) emitInstanceFieldInit() {
 					c.emit(OpSetNameComp)
 				}
 			}
+			c.emitFieldDecoration(m, loadThis)
 			// CreateDataPropertyOrThrow: defined, whatever setter is inherited.
 			c.emit(OpDefineMethodComp)
 			c.emitByte(3)
 			c.emit(OpPop)
+			c.emitFieldExtras(m, loadThis)
 			continue
 		}
 		name, ok := propKeyName(m.Left)
@@ -958,13 +965,17 @@ func (c *compiler) emitInstanceFieldInit() {
 		if m.Right == nil {
 			c.emit(OpUndef)
 		} else {
-			nameAnonExpr(m.Right, name) // NamedEvaluation for `field = () => {}`
+			if c.accessorKeys[m] == "" { // else named from the key, below
+				nameAnonExpr(m.Right, name) // NamedEvaluation for `field = () => {}`
+			}
 			c.inFieldInit = true
 			c.compileExpr(m.Right)
 			c.inFieldInit = false
 		}
+		c.emitFieldDecoration(m, loadThis)
 		c.emitDefineField(name)
 		c.emit(OpPop)
+		c.emitFieldExtras(m, loadThis)
 	}
 }
 
@@ -1041,6 +1052,20 @@ func (c *compiler) privateKey(name string) string {
 func fieldKeySlotName(i int) string { return "*fk" + strconv.Itoa(i) + "*" }
 
 func (c *compiler) compileClass(n *Node) {
+	members, accessors := expandAutoAccessors(n.Args)
+	if accessors != nil {
+		expanded := *n
+		expanded.Args = members
+		n = &expanded
+	}
+	decorated := false
+	for _, m := range n.Args {
+		decorated = decorated || len(elementDecorators(m)) > 0
+	}
+	for _, a := range accessors {
+		decorated = decorated || len(elementDecorators(a.decl)) > 0
+	}
+
 	ctorSlot := c.tempLocal()
 	protoSlot := c.tempLocal()
 	// All parts of a class definition are strict-mode code — the heritage, the
@@ -1056,7 +1081,7 @@ func (c *compiler) compileClass(n *Node) {
 	// has to RUN strict as well, which its own instructions would not.
 	runStrict := false
 	if !savedStrict {
-		runStrict = n.Left != nil
+		runStrict = n.Left != nil || n.Init != nil || decorated
 		for _, m := range n.Args {
 			runStrict = runStrict || m.Flags&fnComputed != 0
 		}
@@ -1068,6 +1093,15 @@ func (c *compiler) compileClass(n *Node) {
 			c.emit(OpSpecialObj)
 			c.emitByte(7)
 		}()
+	}
+
+	// A class's own decorators come before everything else about it, in the scope
+	// around it.
+	classDecs := -1
+	if n.Init != nil {
+		classDecs = c.tempLocal()
+		c.emitDecorators(n.Init.Args)
+		c.emitOpU16(OpPutLocal, uint16(classDecs))
 	}
 
 	// Whether this class body needs a ClassPrivateEnvironment of its own (the
@@ -1091,7 +1125,9 @@ func (c *compiler) compileClass(n *Node) {
 	slotMark := len(c.locals)
 	defer func() {
 		for i := slotMark; i < len(c.locals); i++ {
-			if name := c.locals[i].name; name == "*classctor*" {
+			// Nor do any of the others: a class in a computed key of this one has
+			// locals by the same names.
+			if name := c.locals[i].name; name[0] == '*' {
 				c.locals[i].dead = true
 			}
 		}
@@ -1231,6 +1267,23 @@ func (c *compiler) compileClass(n *Node) {
 	}
 	c.pendingFieldKeys = computedFieldKeys // handed to the constructor by compileFunc
 
+	// Likewise for what decorators and auto-accessors leave to instance creation.
+	var accessorKeys map[*Node]string
+	for _, m := range n.Args {
+		if a := accessors[m]; a != nil && m == a.storage && a.keySlot != "" {
+			c.addLocal(a.keySlot, false)
+			if accessorKeys == nil {
+				accessorKeys = map[*Node]string{}
+			}
+			accessorKeys[m] = a.keySlot
+		}
+	}
+	var fieldDecor map[*Node]int
+	if decorated {
+		fieldDecor = c.declareDecoratorSlots(n.Args, accessors)
+	}
+	c.pendingFieldDecor, c.pendingAccessorKeys = fieldDecor, accessorKeys
+
 	c.compileFunc(ctorFn) // [ctor]
 	c.emitOpU16(OpPutLocal, uint16(ctorSlot))
 	if classCtorSlot >= 0 {
@@ -1280,14 +1333,15 @@ func (c *compiler) compileClass(n *Node) {
 	// initializers afterwards, in their own source order. staticElements records
 	// them; keySlot >= 0 names the class-scope local holding a pre-evaluated
 	// computed key.
-	type staticElement struct {
-		m       *Node
-		keySlot int
-		name    string
-	}
 	var staticElements []staticElement
+	if decorated {
+		staticElements = c.compileDecoratedElements(n.Args, accessors, computedFieldKeys, fieldDecor, protoSlot, ctorSlot)
+	}
 	// Define methods (skip the constructor; it's already the ctor function).
 	for _, m := range n.Args {
+		if decorated {
+			break // done
+		}
 		if m.Kind == NStaticBlock {
 			// A static initialization block runs with the static field initializers,
 			// interleaved with them in source order.
@@ -1321,7 +1375,11 @@ func (c *compiler) compileClass(n *Node) {
 			if m.Flags&(fnGetter|fnSetter) != 0 {
 				// Computed accessor: [target, key, func] -> DEFINE_METHOD_COMP.
 				c.emitOpU16(OpGetLocal, uint16(target))
-				c.compileExpr(m.Left)
+				if accessors[m] != nil {
+					c.compileClassKey(m, accessors)
+				} else {
+					c.compileExpr(m.Left)
+				}
 				c.compileFunc(m.Right)
 				flags := byte(1)
 				if m.Flags&fnSetter != 0 {
@@ -1403,9 +1461,34 @@ func (c *compiler) compileClass(n *Node) {
 	// element has been defined and BEFORE the static elements run, so a static
 	// block or static field initializer can name the class — while a computed key,
 	// evaluated above, still finds it in its temporal dead zone.
+	//
+	// By then the class's own decorators have had their say, and the class is
+	// whatever they made of it.
+	classExtra := -1
+	if classDecs >= 0 {
+		classExtra = c.tempLocal()
+		c.emit(OpArray)
+		c.emitU16(0)
+		c.emitOpU16(OpPutLocal, uint16(classExtra))
+		c.emitConst(c.rt.internString(n.Str))
+		c.emitOpU16(OpGetLocal, uint16(ctorSlot))
+		c.emitOpU16(OpGetLocal, uint16(classDecs))
+		c.emitOpU16(OpGetLocal, uint16(classExtra))
+		c.emit(OpUndef)
+		c.emitDecorate(decApply, decClass)
+		c.emitOpU16(OpPutLocal, uint16(ctorSlot))
+	}
 	if classNameSlot >= 0 {
 		c.emitOpU16(OpGetLocal, uint16(ctorSlot))
 		c.emitOpU16(OpPutLocal, uint16(classNameSlot))
+	}
+	savedDecor, savedAccKeys := c.fieldDecor, c.accessorKeys
+	c.fieldDecor, c.accessorKeys = fieldDecor, accessorKeys
+	loadClass := func() { c.emitOpU16(OpGetLocal, uint16(ctorSlot)) }
+	if decorated {
+		loadClass()
+		c.emitScoped(decStaticExtra)
+		c.emitDecorate(decRunExtra, 0)
 	}
 
 	// Static elements: field initializers and static blocks, in source order,
@@ -1427,7 +1510,7 @@ func (c *compiler) compileClass(n *Node) {
 		// A static field initializer is wrapped in a class-body function invoked
 		// with the constructor as receiver, like a static block. NamedEvaluation
 		// still names an anonymous value from the key.
-		if se.keySlot < 0 {
+		if se.keySlot < 0 && accessorKeys[m] == "" {
 			nameAnonExpr(m.Right, se.name)
 		}
 		initFn := &Node{Kind: NFunc, Flags: fnClassBody, Body: &Node{Kind: NBlock, Args: []*Node{{Kind: NReturn, Right: m.Right}}}}
@@ -1444,14 +1527,23 @@ func (c *compiler) compileClass(n *Node) {
 			if isAnonFuncDef(m.Right) {
 				c.emit(OpSetNameComp)
 			}
+			c.emitFieldDecoration(m, loadClass)
 			// CreateDataPropertyOrThrow on a computed key: a static field named
 			// "prototype" is a TypeError rather than a silent failure.
 			c.emit(OpDefineMethodComp)
 			c.emitByte(3)
 		} else {
+			c.emitFieldDecoration(m, loadClass)
 			c.emitDefineField(se.name)
 		}
 		c.emit(OpPop)
+		c.emitFieldExtras(m, loadClass)
+	}
+	c.fieldDecor, c.accessorKeys = savedDecor, savedAccKeys
+	if classExtra >= 0 {
+		loadClass()
+		c.emitOpU16(OpGetLocal, uint16(classExtra))
+		c.emitDecorate(decRunExtra, 0)
 	}
 
 	// Create each instance private method's SHARED function exactly once, with its
@@ -1460,7 +1552,7 @@ func (c *compiler) compileClass(n *Node) {
 	// (in emitInstanceFieldInit) gives all instances the same private method — the
 	// spec creates it once at class definition, not per construction.
 	for _, m := range instanceFields {
-		if !isInstancePrivateMethod(m) {
+		if decorated || !isInstancePrivateMethod(m) {
 			continue
 		}
 		if m.Right.Str == "" {

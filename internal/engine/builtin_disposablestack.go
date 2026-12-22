@@ -237,13 +237,13 @@ func (rt *Runtime) defineDisposableStack(name string, async bool) {
 			}
 			o.setSlot(slotData, mkbool(true))
 			recs := rt.drainRecords(entries)
-			completion := mkundef()
+			completion := tEmpty
 			for i := len(recs) - 1; i >= 0; i-- {
 				if de := rt.callDisposer(recs[i]); de != nil {
 					completion = rt.suppressDisposalError(de.Value, completion)
 				}
 			}
-			if !completion.IsUndefined() {
+			if !completion.IsEmpty() {
 				return mkundef(), &ThrowError{Value: completion, rt: rt}
 			}
 			return mkundef(), nil
@@ -288,7 +288,7 @@ func (rt *Runtime) disposeStackAsync(entries Value) Value {
 			return
 		}
 		rt.endDriver(drv)
-		if completion.IsUndefined() {
+		if completion.IsEmpty() {
 			rt.resolvePromise(result, ro, mkundef())
 		} else {
 			rt.rejectPromise(ro, completion)
@@ -308,7 +308,10 @@ func (rt *Runtime) disposeStackAsync(entries Value) Value {
 				completion = rt.suppressDisposalError(e.Value, completion)
 				continue
 			}
-			if rt.isPromise(res) {
+			if !rt.isPromise(res) {
+				res = rt.resolvedPromise(res) // Await takes anything, a thenable included
+			}
+			{
 				hasAwaited = true
 				idx, comp := i, completion
 				*drv = append(*drv, comp, res) // carried across the await
@@ -326,7 +329,7 @@ func (rt *Runtime) disposeStackAsync(entries Value) Value {
 		}
 		finish(completion)
 	}
-	step(len(recs)-1, mkundef())
+	step(len(recs)-1, tEmpty)
 	return result
 }
 
