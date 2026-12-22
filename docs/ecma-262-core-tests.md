@@ -1,5 +1,10 @@
 # ECMA-262 core conformance
 
+> **This is a record of 2026-07-26, not of the engine as it is.** Since then goant
+> passes everything `-core` measures, both failures below included, and nearly all
+> of what it leaves out: 53,571 of 53,573 with `-all`. The README's Conformance
+> section has the current numbers.
+
 **42,605 / 42,607 — 99.995%**, measured by `./goant-t262 -core` against test262
 `d1d583db` (2026-07-09) and verified on 2026-07-26.
 

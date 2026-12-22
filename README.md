@@ -5,9 +5,9 @@
 # goant
 
 A JavaScript engine in pure Go, built to embed in Go applications. It passes
-**99.4% of test262** with nothing excluded, and ships an opt-in baseline JIT for
-amd64 and arm64. No cgo, nothing to fetch at build time, one static binary, and
-it cross-compiles wherever Go does.
+**all but two of test262's 53,573 tests**, with nothing excluded, and ships an
+opt-in baseline JIT for amd64 and arm64. No cgo, nothing to fetch at build time,
+one static binary, and it cross-compiles wherever Go does.
 
 ```go
 rt := goant.New()
@@ -256,13 +256,15 @@ rather than an error.
 
 ## Conformance
 
-**99.4% of test262, with nothing excluded.** Not a profile, not a subset.
-`./goant-t262 -all` runs every file in the suite.
+**53,571 of test262's 53,573 tests, with nothing excluded.** Not a profile, not a
+subset. `./goant-t262 -all` runs every file in the suite, and the result is the
+same with the JIT on. The two that fail contradict a third that passes; see
+[Status](#status).
 
 | suite | goant | goja | otto |
 |---|---|---|---|
-| **Test262** (`-all`, every file) | **53,247 / 53,573, 99.4%** | 34,377, 64.2% | 11,205, 20.9% |
-| Test262 `built-ins/RegExp` | **1,877 / 1,879, 99.9%** | 997, 53.1% | 538, 28.6% |
+| **Test262** (`-all`, every file) | **53,571 / 53,573** | 34,377, 64.2% | 11,205, 20.9% |
+| Test262 `built-ins/RegExp` | **1,879 / 1,879** | 997, 53.1% | 538, 28.6% |
 | ant's compat-table corpus (ES1–ESNext) | **1514 / 1514** | n/a | n/a |
 | V8's `mjsunit` | 2,711 / 3,149 | n/a | n/a |
 
@@ -273,13 +275,16 @@ the regex *literal* grammar is a second measurement, at 238 / 238 against goja's
 210 and otto's 40. Neither goja nor otto has an ES module goal, so the runner
 declines module tests rather than emulating them.
 
-At 100%, whole directories: `built-ins/Temporal` (4,603), `annexB` (1,086),
-`built-ins/Promise` (729), `built-ins/Date` (594), `built-ins/Array/prototype`,
-`built-ins/JSON`, `built-ins/Proxy`. `intl402` is 3,356 / 3,357 and
-`built-ins/RegExp` 1,877 / 1,879. **Temporal and Intl are implemented**, both to
-essentially the whole suite, including the sixteen non-ISO calendars and
-CLDR-driven formatting. Of the 326 failures left, two thirds are SpiderMonkey's
-imported suite; [Status](#status) accounts for the rest.
+Every directory is at 100% except `staging/sm`, SpiderMonkey's imported suite, at
+1,404 / 1,406. **Temporal and Intl are implemented**, including the sixteen
+non-ISO calendars and CLDR-driven formatting, and so are the staged proposals the
+suite covers: decorators and auto-accessors, deferred and source-phase imports,
+and JSON, text and bytes modules.
+
+The goja and otto columns were measured with an earlier version of the runner,
+which prepended the harness to each test instead of running it as a script of its
+own the way test262's INTERPRETING.md asks. That accounts for about 16 of the
+tests goant has gained since; theirs have not been re-measured.
 
 ---
 
@@ -440,9 +445,8 @@ bytes-in/bytes-out JSON path, and migrating from v8go.
 [robots](https://robomotion.io/downloads) that run user-provided scripts with
 time and memory limits, on Linux, macOS, and Windows across amd64 and arm64.
 
-There is no tagged release yet, so `go get` must pin a specific commit. The root
-package and `v8go/` are intended to remain stable. `internal/engine` is not a
-public API and may change.
+Releases are tagged, and still v0.x. The root package and `v8go/` are intended to
+remain stable. `internal/engine` is not a public API and may change.
 
 What is still missing:
 
@@ -465,20 +469,17 @@ What is still missing:
   test is `darwin/amd64`, because there is currently no hardware available for
   it.
 
-- **326 Test262 failures.**
+- **Two Test262 failures, which cannot be fixed without breaking a third.**
 
-  These are mainly:
+  In sloppy code, `{ function arguments() {} }` either overwrites the function's
+  `arguments` object or leaves it alone. `annexB/language/function-code/`
+  `block-decl-func-skip-arguments.js` says it is left alone, and quotes the step
+  of the specification that says so. Two tests imported from SpiderMonkey,
+  `staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments.js` and
+  `staging/sm/regress/regress-602621.js`, say it is overwritten. goant follows the
+  specification.
 
-  - 211 failures in `staging/sm`, SpiderMonkey's test suite. These are real
-    semantic gaps, but mostly many small issues rather than one major missing
-    feature.
-  - 47 failures for proposals not implemented yet, including decorators, import
-    defer, import bytes, and source-phase imports.
-  - About 50 failures related to per-function `[[Realm]]`. Some errors must come
-    from the realm where the function was created, but goant currently uses the
-    realm from the current stack.
-  - 10 failures in `SharedArrayBuffer.prototype.slice`, which does not
-    implement the species protocol and mis-clamps an out-of-range start or end.
+- **Agents share a lock, and only the Test262 host can start one.**
 
   `SharedArrayBuffer` and `Atomics` do work across more than one agent, and
   `Atomics.wait`, `waitAsync` and `notify` are implemented with a FIFO waiter
@@ -555,7 +556,7 @@ CGO_ENABLED=0 go build -o goant-t262 ./cmd/goant-t262
 | `goant.go`, `value.go`, `object.go`, `convert.go`, `scope.go`, `json.go`, `errors.go` | the embedding API |
 | `v8go/` | drop-in v8go-compatible binding |
 | `internal/engine` | the engine: values, object model, compiler, interpreter, GC, built-ins |
-| `internal/regexpjs`, `internal/regexp2` | JS regex translation over a vendored regexp2 |
+| `internal/regexpjs`, `internal/regexp2`, `internal/unicase` | JS regex translation over a forked regexp2, and ECMAScript case folding |
 | `internal/jitasm`, `internal/jitmem` | the JIT: instruction encoders and executable memory |
 | `cmd/goant` | CLI (`goant file.js`, `-e`, `--parse`, `--disasm`, `--version`) |
 | `cmd/goant-conf`, `cmd/goant-t262`, `cmd/goant-mjsunit` | conformance harnesses |
