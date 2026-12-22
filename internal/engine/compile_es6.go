@@ -993,8 +993,8 @@ func (c *compiler) mangleClassPrivates(names map[string]bool) map[string]string 
 	if len(names) == 0 {
 		return nil
 	}
-	c.rt.privClassSeq++
-	suffix := "\x00" + strconv.Itoa(c.rt.privClassSeq)
+	c.rt.agent.privClassSeq++
+	suffix := "\x00" + strconv.Itoa(c.rt.agent.privClassSeq)
 	m := make(map[string]string, len(names))
 	for name := range names {
 		m[name] = name + suffix

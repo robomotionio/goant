@@ -20,7 +20,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -42,6 +41,7 @@ func main() {
 		root     = flag.String("t262", "../test262", "path to a test262 checkout")
 		runner   = flag.String("runner", "./goant", "path to the goant runner binary")
 		only     = flag.String("only", "", "run only tests whose path contains this substring")
+		list     = flag.String("list", "", "run only the tests named in this file, one per line (a -failures file works as is)")
 		dir      = flag.String("dir", "", "restrict to this subdirectory under test/ (e.g. language/statements/const)")
 		jobs     = flag.Int("j", 0, "worker count (0 = min(16,NumCPU))")
 		timeout  = flag.Duration("timeout", 10*time.Second, "per-execution timeout")
@@ -68,7 +68,12 @@ func main() {
 		fatal(err)
 	}
 
-	tests, err := discover(testDir, *only)
+	var tests []string
+	if *list != "" {
+		tests, err = readList(*root, *list, *only)
+	} else {
+		tests, err = discover(testDir, *only)
+	}
 	if err != nil {
 		fatal(err)
 	}
@@ -114,6 +119,32 @@ func discover(testDir, only string) ([]string, error) {
 	})
 	sort.Strings(out)
 	return out, err
+}
+
+// readList names the tests to run from a file rather than from the tree, which
+// is what makes re-running last time's failures a matter of seconds. Everything
+// after a tab is ignored, so the file -failures writes can be handed straight
+// back. A name that is not in the checkout is an error: a list that silently
+// shrank would report a better score than it measured.
+func readList(root, file, only string) ([]string, error) {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		name, _, _ := strings.Cut(strings.TrimSpace(line), "\t")
+		if name == "" || !strings.Contains(name, only) {
+			continue
+		}
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if _, err := os.Stat(path); err != nil {
+			return nil, err
+		}
+		out = append(out, path)
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // ---- harness ----
@@ -524,28 +555,22 @@ func runOne(runner, root, path string, harness map[string]string, timeout time.D
 		incSrc = append(incSrc, h)
 	}
 
-	// A Module runs in the Module goal (implicitly strict, this===undefined) and
-	// cannot be concatenated with the script harness; the harness is instead run
-	// as a script prelude sharing the realm.
-	if m.isModule {
-		var pre strings.Builder
-		pre.WriteString(harness["assert.js"])
-		pre.WriteByte('\n')
-		pre.WriteString(harness["sta.js"])
-		pre.WriteByte('\n')
-		pre.WriteString(host262JS)
-		if m.isAsync {
-			pre.WriteString(harness["doneprintHandle.js"])
-			pre.WriteByte('\n')
-		}
-		for _, h := range incSrc {
-			pre.WriteString(h)
-			pre.WriteByte('\n')
-		}
-		preFile := scratch + ".prelude.js"
-		if err := os.WriteFile(preFile, []byte(pre.String()), 0o644); err != nil {
+	// The harness is a Script of its own, evaluated into the realm before the
+	// test is: INTERPRETING.md has assert.js, sta.js and the includes "evaluated
+	// in the test realm's global scope prior to test execution", and the strict
+	// directive inserted into the TEST. Concatenating the two put the directive
+	// in front of the harness as well, so in the strict variant every helper ran
+	// as strict code — and a helper that evals what it is given
+	// (sm/non262-strict-shell.js) then answered for a mode nobody asked about.
+	preFile := scratch + ".prelude.js"
+	if !m.isRaw {
+		if err := os.WriteFile(preFile, []byte(prelude(m, harness, incSrc)), 0o644); err != nil {
 			return result{rel, outFail, "write: " + err.Error()}
 		}
+	}
+
+	// A Module runs in the Module goal: implicitly strict, this===undefined.
+	if m.isModule {
 		// The module source is used verbatim (unlike a script, which is
 		// concatenated with the harness), so the test file itself is handed to the
 		// runner: its import specifiers must resolve against the real test
@@ -561,42 +586,29 @@ func runOne(runner, root, path string, harness map[string]string, timeout time.D
 		return result{rel, outPass, ""}
 	}
 
-	// A script is concatenated with the harness into a scratch file, so its path
-	// cannot locate the _FIXTURE modules an import() names: pass the test's own
-	// directory as the resolution base.
+	// A script is written out per variant to a scratch file, so its path cannot
+	// locate the _FIXTURE modules an import() names: pass the test's own directory
+	// as the resolution base.
 	baseDir := filepath.Dir(path)
 	for _, variant := range m.variants() {
-		full := assemble(variant, m, string(src), harness, incSrc)
+		full := string(src)
+		if variant == "strict" {
+			full = "\"use strict\";\n" + full
+		}
 		if err := os.WriteFile(scratch, []byte(full), 0o644); err != nil {
 			return result{rel, outFail, "write: " + err.Error()}
 		}
-		ex := execRunnerArgs(runner, []string{"-module-base", baseDir, scratch}, timeout)
+		args := []string{"-module-base", baseDir}
+		if !m.isRaw {
+			args = append(args, "-prelude", preFile)
+		}
+		ex := execRunnerArgs(runner, append(args, scratch), timeout)
 		notePeak(rel, ex.maxRSS)
 		if ok, reason := classify(m, ex); !ok {
 			return result{rel, outFail, variant + ": " + reason}
 		}
 	}
 	return result{rel, outPass, ""}
-}
-
-// host262JS defines the Test262 host object $262. evalScript is indirect
-// (global-scope) eval; global is the global object (indirect eval's `this`);
-// detachArrayBuffer uses the engine's transferring ArrayBuffer.prototype.transfer;
-// gc is a no-op. createRealm/agent are unsupported (their tests are not covered).
-// $262.global uses globalThis rather than (0,eval)("this") so the harness does
-// not reference `eval` at the script's top level — a test that declares
-// `let eval` would otherwise put that reference in its temporal dead zone.
-// The engine provides $262 itself now -- global, createRealm, evalScript, gc
-// and detachArrayBuffer -- and its createRealm makes a real second realm with
-// its own global lexical environment. The shim that used to stand in for it
-// could only fake one, so a script evaluated in the "other" realm shared this
-// realm's bindings and a test declaring the same name in both failed to parse.
-var host262JS = ""
-
-// jsQuote renders s as a JavaScript string literal.
-func jsQuote(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
 }
 
 func (m meta) variants() []string {
@@ -612,27 +624,22 @@ func (m meta) variants() []string {
 	}
 }
 
-func assemble(variant string, m meta, testSrc string, harness map[string]string, incSrc []string) string {
+// prelude is the harness a test runs on: the two files every test gets, the
+// async completion helper when it is asked for, then the includes in order.
+func prelude(m meta, harness map[string]string, incSrc []string) string {
 	var b strings.Builder
-	if variant == "strict" {
-		b.WriteString("\"use strict\";\n")
-	}
-	if variant != "raw" {
-		b.WriteString(harness["assert.js"])
+	b.WriteString(harness["assert.js"])
+	b.WriteByte('\n')
+	b.WriteString(harness["sta.js"])
+	b.WriteByte('\n')
+	if m.isAsync {
+		b.WriteString(harness["doneprintHandle.js"])
 		b.WriteByte('\n')
-		b.WriteString(harness["sta.js"])
-		b.WriteByte('\n')
-		b.WriteString(host262JS)
-		if m.isAsync {
-			b.WriteString(harness["doneprintHandle.js"])
-			b.WriteByte('\n')
-		}
-		for _, h := range incSrc {
-			b.WriteString(h)
-			b.WriteByte('\n')
-		}
 	}
-	b.WriteString(testSrc)
+	for _, h := range incSrc {
+		b.WriteString(h)
+		b.WriteByte('\n')
+	}
 	return b.String()
 }
 

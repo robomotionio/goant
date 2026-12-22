@@ -55,6 +55,13 @@ type object struct {
 	// other means of naming the cell it must keep. See collect.go.
 	self Handle
 
+	// realm is a function's [[Realm]], as an index into agentState.realms: whose
+	// global a sloppy `this` becomes, whose TypeError it throws, whose
+	// %Array.prototype% its literals inherit from. Meaningful on functions only.
+	// It sits in the four bytes self leaves before the next word, so it costs an
+	// object nothing.
+	realm uint32
+
 	proto Value
 	shape *shape
 
@@ -167,6 +174,9 @@ type objectExt struct {
 
 	// gen is set for generator objects (their suspended coroutine).
 	gen *genState
+
+	// helper is set for Iterator Helper objects (their suspended step).
+	helper *iterHelper
 
 	// argMap is the [[ParameterMap]] of a mapped arguments object: the indices
 	// that alias their function's formal parameters (see arguments.go).

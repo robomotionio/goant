@@ -215,7 +215,7 @@ func (rt *Runtime) jitResolveCallee(fnVal Value) (*svFunc, *closure) {
 		return e.fn, e.cl
 	}
 	o := rt.objPtr(fnVal)
-	if o == nil || o.native != nil || o.proxy != nil || !o.flags.isCallable {
+	if o == nil || o.native != nil || o.proxy != nil || !o.flags.isCallable || o.realm != rt.realmIdx {
 		return nil, nil
 	}
 	cl := o.clPtr
@@ -944,8 +944,8 @@ running:
 				// the constructor) captures the chain, which is what gives each
 				// evaluation of the same class body its own Private Names — while a
 				// nested class body still reaches the enclosing class's names.
-				rt.privEnvSeq++
-				privEnv = &privScope{tag: rt.privEnvSeq, parent: privEnv}
+				rt.agent.privEnvSeq++
+				privEnv = &privScope{tag: rt.agent.privEnvSeq, parent: privEnv}
 			case 5:
 				// Leave a class body.
 				if privEnv != nil {
@@ -2316,7 +2316,7 @@ running:
 				// Not the intrinsic after all: an ordinary call, and in tail position a
 				// proper one — reuse this frame exactly as OpTailCall does.
 				if evalTail {
-					if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil {
+					if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil && o.realm == rt.realmIdx {
 						if cl2 := o.clPtr; cl2 != nil &&
 							!cl2.fn.isGenerator && !cl2.fn.isAsync && !cl2.fn.isClassCtor {
 							closeAll()
@@ -2366,7 +2366,7 @@ running:
 			if op == OpTailCallMethod {
 				tailThis = pop()
 			}
-			if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil {
+			if o := rt.objPtr(callee); o != nil && o.native == nil && o.proxy == nil && o.realm == rt.realmIdx {
 				if cl2 := o.clPtr; cl2 != nil &&
 					!cl2.fn.isGenerator && !cl2.fn.isAsync && !cl2.fn.isClassCtor {
 					closeAll()

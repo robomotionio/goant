@@ -58,6 +58,9 @@ type genState struct {
 	thisVal Value
 	args    []Value
 
+	// rt is the realm whose function this is, and so the realm its body runs in
+	// however far away the call to next() came from. See genDrive.
+	rt      *Runtime
 	toGen   chan genResume
 	fromGen chan genMsg
 
@@ -114,6 +117,7 @@ func (rt *Runtime) newGenState(fn *svFunc, cl *closure, fnVal, thisVal Value, ar
 		fnVal:    fnVal,
 		thisVal:  thisVal,
 		args:     args,
+		rt:       rt,
 		toGen:    make(chan genResume),
 		fromGen:  make(chan genMsg),
 		genDepth: rt.frameDepth,
@@ -139,7 +143,7 @@ func (rt *Runtime) genRun(g *genState) {
 
 // genDrive advances a suspended coroutine one step, returning what it produced.
 // It saves/restores the driver's curGen and frame depth around the handoff.
-func (rt *Runtime) genDrive(g *genState, kind genResumeKind, val Value) genMsg {
+func (rt *Runtime) genDrive(g *genState, kind genResumeKind, val Value) (m genMsg) {
 	if g.running {
 		// GeneratorValidate: resuming a generator that is already executing (a
 		// re-entrant next/return/throw from within its own body) is a TypeError.
@@ -154,6 +158,12 @@ func (rt *Runtime) genDrive(g *genState, kind genResumeKind, val Value) genMsg {
 		default:
 			return genMsg{value: mkundef(), done: true}
 		}
+	}
+	if g.rt != rt {
+		// `otherRealm.next.call(gen)`: the frames being resumed are g.rt's, and so
+		// is the curGen its suspension will look for.
+		rt.inRealm(g.rt, func() { m = g.rt.genDrive(g, kind, val) })
+		return m
 	}
 	prevGen := rt.curGen
 	mainDepth := rt.frameDepth
@@ -195,7 +205,7 @@ func (rt *Runtime) genDrive(g *genState, kind genResumeKind, val Value) genMsg {
 	}
 	g.running = true
 	g.toGen <- genResume{kind: kind, val: val}
-	m := <-g.fromGen
+	m = <-g.fromGen
 	g.running = false
 	g.genDepth = rt.frameDepth
 	rt.parked = rt.parked[:len(rt.parked)-1]
@@ -360,6 +370,12 @@ func (rt *Runtime) initGeneratorBuiltin() {
 // queue mid-step).
 func (rt *Runtime) asyncGenDrain(g *genState) {
 	if g.asyncActive || len(g.asyncReqs) == 0 {
+		return
+	}
+	if g.rt != rt {
+		// Everything from here on is the generator's own business — its frames,
+		// its awaits, asyncFrames — whichever realm's next() queued the request.
+		rt.inRealm(g.rt, func() { g.rt.asyncGenDrain(g) })
 		return
 	}
 	g.asyncActive = true

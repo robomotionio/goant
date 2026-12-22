@@ -28,6 +28,7 @@ func (rt *Runtime) initFunctionBuiltin() {
 	proto := rt.objPtr(rt.functionProto)
 	// Function.prototype is a callable no-op (ant behavior).
 	proto.flags.isCallable = true
+	proto.realm = rt.realmIdx
 	proto.native = func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		return mkundef(), nil
 	}

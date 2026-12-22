@@ -24,15 +24,15 @@ type job struct {
 // enqueueMicrotask appends a job to the promise-reaction queue. Every Value the
 // closure captured must be passed as a root.
 func (rt *Runtime) enqueueMicrotask(fn func(), roots ...Value) {
-	rt.microtasks = append(rt.microtasks, job{run: fn, roots: roots})
+	rt.agent.microtasks = append(rt.agent.microtasks, job{run: fn, roots: roots})
 }
 
 // drainMicrotasks runs queued jobs FIFO until the queue empties (jobs may
 // enqueue further jobs).
 func (rt *Runtime) drainMicrotasks() {
-	for len(rt.microtasks) > 0 {
-		j := rt.microtasks[0]
-		rt.microtasks = rt.microtasks[1:]
+	for len(rt.agent.microtasks) > 0 {
+		j := rt.agent.microtasks[0]
+		rt.agent.microtasks = rt.agent.microtasks[1:]
 		done := rt.holdInFlight(j.roots)
 		j.run()
 		done()
@@ -87,8 +87,8 @@ func (rt *Runtime) runEventLoop() {
 		}
 		// Pick the earliest live task by (delay, seq).
 		best := -1
-		for i := range rt.macrotasks {
-			t := &rt.macrotasks[i]
+		for i := range rt.agent.macrotasks {
+			t := &rt.agent.macrotasks[i]
 			if t.cancelled {
 				continue
 			}
@@ -96,7 +96,7 @@ func (rt *Runtime) runEventLoop() {
 				best = i
 				continue
 			}
-			b := &rt.macrotasks[best]
+			b := &rt.agent.macrotasks[best]
 			if t.delay < b.delay || (t.delay == b.delay && t.seq < b.seq) {
 				best = i
 			}
@@ -114,14 +114,14 @@ func (rt *Runtime) runEventLoop() {
 			}
 			break
 		}
-		t := rt.macrotasks[best]
+		t := rt.agent.macrotasks[best]
 		if t.period > 0 {
 			// setInterval: re-arm with a fresh seq so siblings interleave fairly.
-			rt.timerSeq++
-			rt.macrotasks[best].delay = t.delay + t.period
-			rt.macrotasks[best].seq = rt.timerSeq
+			rt.agent.timerSeq++
+			rt.agent.macrotasks[best].delay = t.delay + t.period
+			rt.agent.macrotasks[best].seq = rt.agent.timerSeq
 		} else {
-			rt.macrotasks = append(rt.macrotasks[:best], rt.macrotasks[best+1:]...)
+			rt.agent.macrotasks = append(rt.agent.macrotasks[:best], rt.agent.macrotasks[best+1:]...)
 		}
 		if rt.exitCode != nil {
 			return
@@ -137,8 +137,8 @@ func (rt *Runtime) runEventLoop() {
 
 // scheduleTimer enqueues a timer callback and returns its numeric id.
 func (rt *Runtime) scheduleTimer(fn Value, delay, period float64, args []Value) Value {
-	rt.timerSeq++
-	id := rt.timerSeq
+	rt.agent.timerSeq++
+	id := rt.agent.timerSeq
 	if delay < 0 || delay != delay {
 		delay = 0
 	}
@@ -149,7 +149,7 @@ func (rt *Runtime) scheduleTimer(fn Value, delay, period float64, args []Value) 
 		// milliseconds from now", and now is here.
 		t.deadline = time.Now().Add(time.Duration(delay) * time.Millisecond)
 	}
-	rt.macrotasks = append(rt.macrotasks, t)
+	rt.agent.macrotasks = append(rt.agent.macrotasks, t)
 	return mknum(float64(id))
 }
 
@@ -159,9 +159,9 @@ func (rt *Runtime) cancelTimer(id Value) {
 		return
 	}
 	n := uint64(id.Number())
-	for i := range rt.macrotasks {
-		if rt.macrotasks[i].id == n {
-			rt.macrotasks[i].cancelled = true
+	for i := range rt.agent.macrotasks {
+		if rt.agent.macrotasks[i].id == n {
+			rt.agent.macrotasks[i].cancelled = true
 		}
 	}
 }

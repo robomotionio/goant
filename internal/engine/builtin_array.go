@@ -501,6 +501,16 @@ func (rt *Runtime) arraySpeciesCreate(this Value, length int) (Value, *ThrowErro
 	if e != nil {
 		return mkundef(), e
 	}
+	// Another realm's %Array% is not a request for one of its arrays: the result
+	// belongs to the realm of the method that is running.
+	if rt.isConstructorValue(ctor) {
+		if e := rt.checkFunctionRealm(ctor); e != nil {
+			return mkundef(), e
+		}
+		if r := rt.functionRealm(ctor); r != rt && ctor == r.arrayCtor {
+			ctor = mkundef()
+		}
+	}
 	if ctor.IsObjectType() && rt.symSpecies != 0 {
 		// C is replaced by Get(C, @@species): undefined/null species -> default array.
 		sp, e := rt.getElement(ctor, rt.symSpecies)
@@ -2176,6 +2186,7 @@ func (rt *Runtime) initArrayBuiltin() {
 		proto.defineOwnSymbol(rt.symUnscopables.handle(), unsc, attrConfigurable)
 	}
 	rt.defSpeciesGetter(ctor)
+	rt.arrayCtor = ctor
 	rt.defGlobal("Array", ctor)
 }
 

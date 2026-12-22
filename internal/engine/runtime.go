@@ -19,11 +19,6 @@ import (
 // public entry points. Phases 1–3 wire in the lexer/parser, object model, and
 // interpreter.
 type Runtime struct {
-	// privClassSeq assigns a unique id to each compiled class body, so a private
-	// name `#x` in one class is a distinct storage key from `#x` in another
-	// (per-class private-name identity / brand check).
-	privClassSeq int
-
 	// Heap pools (TODO 0.2). Payload element types are placeholders that fill
 	// in as the object model (Phase 2) and strings land.
 	objects  *pool[object]
@@ -98,6 +93,7 @@ type Runtime struct {
 	objectProto   Value
 	functionProto Value
 	arrayProto    Value
+	arrayCtor     Value // %Array%, which ArraySpeciesCreate tells apart by realm
 	stringProto   Value
 	numberProto   Value
 	bigintProto   Value
@@ -162,11 +158,6 @@ type Runtime struct {
 	// and the coroutine goroutine via curGen's channels.
 	curGen *genState
 
-	// microtasks is the promise-reaction job queue (ant microtask ring). It is
-	// drained after the top-level script and after each callback that may have
-	// enqueued jobs.
-	microtasks []job
-
 	// inFlight roots what the job or timer currently running captured.
 	//
 	// A job is taken off its queue before it runs — it has to be, or a
@@ -191,11 +182,6 @@ type Runtime struct {
 	// other type can build one without reaching through the global.
 	temporalProto [kindCount]Value
 
-	// macrotasks is the timer queue (setTimeout/setInterval). goant has no real
-	// clock: tasks run in (delay, insertion) order after microtasks drain.
-	macrotasks []macrotask
-	timerSeq   uint64
-
 	// realTimers switches the loop to the wall clock. See SetRealTimers.
 	realTimers bool
 
@@ -212,11 +198,6 @@ type Runtime struct {
 	// including inside a nested drain, so a callback that drains again inherits
 	// the same deadline rather than losing it.
 	loopCtx context.Context
-
-	// FinalizationRegistry [[Cells]], keyed by the registry object. Cleanup
-	// callbacks never fire (no tracing GC), but register/unregister bookkeeping
-	// and its brand check are program-observable.
-	finRegistries map[*object][]finCell
 
 	// sabProto is %SharedArrayBuffer.prototype%, needed to wrap bytes broadcast
 	// from another agent. See agent.go.
@@ -259,6 +240,20 @@ type Runtime struct {
 	// and 7% of Octane's earley-boyer. As a slice it is a bounds check and a
 	// nil store.
 	jitOpenUpvals []map[int]*upvalue
+
+	// realmIdx is this realm's position in agent.realms, and what every function
+	// it creates is stamped with: a function's [[Realm]]. See callInRealm.
+	realmIdx uint32
+
+	// crossCaller is the realm that made the innermost cross-realm call into this
+	// one, and crossDepth the frame depth that call entered at. See inRealm.
+	crossCaller *Runtime
+	crossDepth  int
+
+	// intrinsicProtos lists this realm's intrinsic prototype objects in the
+	// order markNativeConstructors met them. Every realm is initialised by the
+	// same code, so one index names the same intrinsic in all of them.
+	intrinsicProtos []Value
 
 	// agent is shared by every realm built on these pools. A handle means the
 	// same cell in all of them, so a collection driven from any one realm must
@@ -347,8 +342,6 @@ type Runtime struct {
 	// pendingModule is the record whose body is about to start; runFrame hands
 	// it the frame's locals slice so importers keep a live view of its bindings.
 	pendingModule *moduleRecord
-	// shadowRealms holds the isolated Runtime behind each ShadowRealm instance.
-	shadowRealms map[*object]*shadowRealm
 	// wrapFailed marks that building a ShadowRealm wrapper hit an abrupt
 	// completion inside the other realm, which surfaces here as a TypeError.
 	wrapFailed       bool
@@ -389,8 +382,6 @@ type Runtime struct {
 	// callerPrivEnv carries the class-evaluation tag of the frame performing a
 	// direct eval, so the eval'd code's private accesses share its identity.
 	callerPrivEnv *privScope
-	// privEnvSeq allocates class-evaluation tags; 0 means "no class".
-	privEnvSeq uint32
 
 	// globalLex is the declarative half of the global environment record: the
 	// Script-level let/const/class bindings, which are not properties of the
@@ -680,11 +671,15 @@ func (rt *Runtime) NewRealm() *Runtime {
 		// of who has roots in them: a collection driven from either realm has to
 		// trace both, or it frees the sibling's heap.
 		agent: rt.agent,
+
+		// The objects are shared, so an indexed accessor defined in one realm can
+		// intercept a write made in another. See noteIndexedIntercept.
+		indexedProtoIntercept: rt.indexedProtoIntercept,
+
+		realmIdx: uint32(len(rt.agent.realms)),
 	}
+	r.agent.realms = append(r.agent.realms, r)
 	r.initRealm()
-	if r.agent != nil {
-		r.agent.realms = append(r.agent.realms, r)
-	}
 	return r
 }
 
@@ -693,6 +688,35 @@ func (rt *Runtime) NewRealm() *Runtime {
 // collector may sweep without tracing all of them.
 type agentState struct {
 	realms []*Runtime
+
+	// microtasks is the promise-reaction job queue (ant microtask ring). It is
+	// drained after the top-level script and after each callback that may have
+	// enqueued jobs. One queue for the agent, not one per realm: the order jobs
+	// run in is the order they were queued, whichever realm's function queued
+	// them, and a realm's own queue would only be drained if something drove it.
+	microtasks []job
+
+	// macrotasks is the timer queue (setTimeout/setInterval). goant has no real
+	// clock: tasks run in (delay, insertion) order after microtasks drain.
+	macrotasks []macrotask
+	timerSeq   uint64
+
+	// privClassSeq assigns a unique id to each compiled class body, so a private
+	// name `#x` in one class is a distinct storage key from `#x` in another
+	// (per-class private-name identity / brand check). privEnvSeq allocates
+	// class-EVALUATION tags; 0 means "no class". Both identify something an
+	// object carries from realm to realm, so a per-realm count would hand the
+	// same identity to two different classes.
+	privClassSeq int
+	privEnvSeq   uint32
+
+	// FinalizationRegistry [[Cells]], keyed by the registry object. Cleanup
+	// callbacks never fire, but register/unregister bookkeeping and its brand
+	// check are program-observable.
+	finRegistries map[*object][]finCell
+
+	// shadowRealms holds the isolated Runtime behind each ShadowRealm instance.
+	shadowRealms map[*object]*shadowRealm
 
 	// The iterator side tables, keyed by the iterator OBJECT. They live here and
 	// not on the Runtime because the state belongs to the object, and an object
@@ -788,9 +812,7 @@ func (rt *Runtime) markNativeConstructors() {
 		// Name the prototype, so that a constructor reached from another realm
 		// can find that realm's copy of it. See intrinsicInRealmOf.
 		if ok {
-			if po := rt.objPtr(p); po != nil {
-				po.setSlot(slotIntrinsicName, rt.newString(path))
-			}
+			rt.noteIntrinsicProto(p)
 		}
 	}
 	markMembers := func(container Value, prefix string) {
@@ -810,11 +832,22 @@ func (rt *Runtime) markNativeConstructors() {
 			markMembers(v, ns+".")
 		}
 	}
-	// A function's realm is the one whose %Function.prototype% it inherits
-	// from, so marking that one object marks every function in the realm.
-	if fp := rt.objPtr(rt.functionProto); fp != nil {
-		fp.setSlot(slotRealmGlobal, rt.global)
+	// The function kinds whose constructors are not reachable from the global,
+	// and the generator prototypes, which belong to no constructor at all.
+	for _, p := range []Value{rt.asyncFunctionProto, rt.generatorFuncProto, rt.asyncGeneratorFnProto,
+		rt.genProto, rt.asyncGenProto} {
+		rt.noteIntrinsicProto(p)
 	}
+}
+
+// noteIntrinsicProto files an intrinsic prototype under the next index, which it
+// also carries, so that another realm's counterpart can be found from it. See
+// intrinsicInRealmOf.
+func (rt *Runtime) noteIntrinsicProto(p Value) {
+	if po := rt.objPtr(p); po != nil {
+		po.setSlot(slotIntrinsicIndex, mknum(float64(len(rt.intrinsicProtos))))
+	}
+	rt.intrinsicProtos = append(rt.intrinsicProtos, p)
 }
 
 // initPrototypes creates the core prototype objects. Object.prototype is the

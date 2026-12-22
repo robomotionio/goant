@@ -2,7 +2,6 @@ package engine
 
 import (
 	"strconv"
-	"strings"
 )
 
 // Function objects & the call machinery (ant src/ant.c function sections +
@@ -28,6 +27,7 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 	obj.typeTag = TFunc
 	obj.flags.extensible = true
 	obj.flags.isCallable = true
+	obj.realm = rt.realmIdx
 
 	ch, cl := rt.closures.alloc()
 	cl.fn = fn
@@ -202,6 +202,7 @@ func (rt *Runtime) newNativeFunc(name string, length int, fn nativeFunc) Value {
 	obj.typeTag = TFunc
 	obj.flags.extensible = true
 	obj.flags.isCallable = true
+	obj.realm = rt.realmIdx
 	obj.native = fn
 	obj.defineOwn("length", mknum(float64(length)), attrConfigurable)
 	obj.defineOwn("name", rt.internString(name), attrConfigurable)
@@ -220,14 +221,21 @@ func (rt *Runtime) construct(fnVal Value, args []Value) (Value, *ThrowError) {
 // is returned as-is; undefined resolves to GetThisBinding (a ReferenceError if
 // super() has not run); any other value is a TypeError.
 func (rt *Runtime) derivedCtorReturn(r, thisBinding Value) (Value, *ThrowError) {
+	// [[Construct]] makes these checks after it has removed the callee's context,
+	// so the errors are the caller's: a different realm's when this frame is the
+	// one a cross-realm call entered by.
+	er := rt
+	if rt.crossCaller != nil && rt.frameDepth == rt.crossDepth {
+		er = rt.crossCaller
+	}
 	if r.IsObjectType() || r.Type() == TTypedArray {
 		return r, nil
 	}
 	if !r.IsUndefined() {
-		return mkundef(), rt.typeError("Derived constructors may only return object or undefined")
+		return mkundef(), er.typeError("Derived constructors may only return object or undefined")
 	}
 	if thisBinding.IsEmpty() {
-		return mkundef(), rt.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
+		return mkundef(), er.referenceError("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
 	}
 	return thisBinding, nil
 }
@@ -279,11 +287,12 @@ func (rt *Runtime) newTargetProto(fallback Value) Value {
 	}
 	// constructWithTarget already performed the single observable [[Get]] of
 	// new.target.prototype and cached it; an object result is the instance's
-	// prototype, anything else falls back to the intrinsic default.
+	// prototype, anything else falls back to the intrinsic default of
+	// new.target's realm.
 	if rt.pendingNewTargetProto.IsObjectType() {
 		return rt.pendingNewTargetProto
 	}
-	return fallback
+	return rt.intrinsicInRealmOf(rt.pendingNewTarget, fallback)
 }
 
 // newTargetProtoE is GetPrototypeFromConstructor at the constructor's own
@@ -308,57 +317,94 @@ func (rt *Runtime) newTargetProtoE(fallback Value) (Value, *ThrowError) {
 	return rt.intrinsicInRealmOf(rt.pendingNewTarget, fallback), nil
 }
 
-// intrinsicInRealmOf answers the fallback prototype as new.target's realm knows
-// it. A function's realm is the one whose %Function.prototype% it inherits
-// from, so there is nothing to store per function.
+// intrinsicInRealmOf answers an intrinsic prototype as new.target's realm knows
+// it: GetPrototypeFromConstructor's fallback is realm.[[Intrinsics]].[[<name>]],
+// not the running constructor's own.
 func (rt *Runtime) intrinsicInRealmOf(newTarget, fallback Value) Value {
-	name := ""
-	if fo := rt.objPtr(fallback); fo != nil {
-		if v := fo.getSlot(slotIntrinsicName); v.IsString() {
-			name = rt.strGo(v)
-		}
-	}
-	if name == "" {
+	r := rt.functionRealm(newTarget)
+	fo := rt.objPtr(fallback)
+	if fo == nil {
 		return fallback
 	}
-	global := rt.realmGlobalOf(newTarget)
-	if global.IsUndefined() || global == rt.global {
+	idx := fo.getSlot(slotIntrinsicIndex)
+	if idx.Type() != TNum || int(idx.Number()) >= len(r.intrinsicProtos) {
 		return fallback
 	}
-	// Walk the dotted path in the other realm's global; anything missing means
-	// that realm does not have the intrinsic, and ours stands.
-	cur := global
-	for _, part := range strings.Split(name+".prototype", ".") {
-		o := rt.objPtr(cur)
-		if o == nil {
-			return fallback
-		}
-		v, ok := o.getOwn(part)
-		if !ok {
-			return fallback
-		}
-		cur = v
-	}
-	if !cur.IsObjectType() {
-		return fallback
-	}
-	return cur
+	return r.intrinsicProtos[int(idx.Number())]
 }
 
-// realmGlobalOf is the global of the realm a function belongs to, found by
-// walking to the %Function.prototype% it inherits from.
-func (rt *Runtime) realmGlobalOf(fn Value) Value {
-	for i := 0; i < 32; i++ {
-		o := rt.objPtr(fn)
+// functionRealm is GetFunctionRealm for a value whose Proxies are known not to
+// be revoked: the realm of the function under any bound functions and Proxies.
+// checkFunctionRealm is the half that throws.
+func (rt *Runtime) functionRealm(v Value) *Runtime {
+	for i := 0; i < maxProtoChainDepth; i++ {
+		o := rt.objPtr(v)
 		if o == nil {
-			return mkundef()
+			return rt
 		}
-		if v := o.getSlot(slotRealmGlobal); v.IsObjectType() {
-			return v
+		if o.proxy != nil {
+			v = o.proxy.target
+			continue
 		}
-		fn = o.proto
+		if !o.flags.isCallable {
+			return rt
+		}
+		if bt := o.getSlot(slotTargetFunc); bt.IsObjectLike() {
+			v = bt
+			continue
+		}
+		return rt.agent.realms[o.realm]
 	}
-	return mkundef()
+	return rt
+}
+
+// callCrossRealm calls a function that belongs to another realm of this agent.
+//
+// PrepareForOrdinaryCall makes the callee's realm the running one, and here the
+// running realm IS the *Runtime a frame executes on, so the call is handed to
+// the callee's. This is the only place a call changes realm; everything that
+// calls a function without going through callValue has to rule the case out
+// first (jitResolveCallee, and the interpreter's tail call).
+func (rt *Runtime) callCrossRealm(realm uint32, fnVal, thisVal Value, args []Value) (v Value, e *ThrowError) {
+	// Each realm counts its own frames, so the bound on the Go stack is the sum.
+	depth := 0
+	rt.forEachRealm(func(r *Runtime) { depth += r.frameDepth })
+	if depth > maxFrameDepth {
+		return mkundef(), rt.rangeError("Maximum call stack size exceeded")
+	}
+	r := rt.agent.realms[realm]
+	rt.inRealm(r, func() { v, e = r.callValue(fnVal, thisVal, args) })
+	return v, e
+}
+
+// inRealm runs f with r as the running realm, on behalf of code running in rt.
+//
+// Most of what a Runtime holds is either the realm's own or is found by the
+// collector in whichever realm it was left: each realm keeps its own frame
+// chain, and markRoots walks them all. What has to cross is what the callee
+// reads about its caller. new.target is handed over in these fields rather than
+// as an argument, and a built-in on rt's stack holds values nobody has
+// published, so it must hold off a collection started by r just as it does one
+// started by rt.
+func (rt *Runtime) inRealm(r *Runtime, f func()) {
+	if r == rt {
+		f()
+		return
+	}
+	nt, ntProto, ntErr := r.pendingNewTarget, r.pendingNewTargetProto, r.pendingNewTargetProtoErr
+	native, strict := r.nativeDepth, r.frameStrict
+	caller, callerDepth := r.crossCaller, r.crossDepth
+	defer func() {
+		r.crossCaller, r.crossDepth = caller, callerDepth
+		r.pendingNewTarget, r.pendingNewTargetProto, r.pendingNewTargetProtoErr = nt, ntProto, ntErr
+		r.nativeDepth, r.frameStrict = native, strict
+	}()
+	r.pendingNewTarget = rt.pendingNewTarget
+	r.pendingNewTargetProto, r.pendingNewTargetProtoErr = rt.pendingNewTargetProto, rt.pendingNewTargetProtoErr
+	r.nativeDepth += rt.nativeDepth
+	r.crossCaller, r.crossDepth = rt, r.frameDepth+1
+	r.frameStrict = rt.frameStrict
+	f()
 }
 
 // constructing reports whether the current native builtin was invoked via
@@ -440,12 +486,19 @@ func (rt *Runtime) constructWithTarget(fnVal Value, args []Value, newTarget Valu
 	thisProto := proto
 	if !thisProto.IsObjectType() {
 		// GetPrototypeFromConstructor falls back to the constructor's realm's
-		// intrinsic — and GetFunctionRealm throws for a revoked Proxy, which is the
-		// only way that step is observable in a single-realm engine.
+		// intrinsic — and GetFunctionRealm throws for a revoked Proxy.
 		if rerr := rt.checkFunctionRealm(newTarget); rerr != nil {
 			return mkundef(), rerr
 		}
-		thisProto = rt.intrinsicInRealmOf(newTarget, rt.objectProto)
+		// A built-in constructor's default is its own prototype, which is what its
+		// "prototype" property holds: those are all non-writable.
+		fallback := rt.objectProto
+		if o.native != nil {
+			if p, ok := o.getOwn("prototype"); ok && p.IsObjectType() {
+				fallback = p
+			}
+		}
+		thisProto = rt.intrinsicInRealmOf(newTarget, fallback)
 	}
 	thisObj := rt.newObject(thisProto)
 	rt.pendingNewTarget = newTarget
@@ -573,6 +626,9 @@ func (rt *Runtime) callValue(fnVal, thisVal Value, args []Value) (Value, *ThrowE
 	}
 	if o.proxy != nil {
 		return rt.proxyApply(o.proxy, thisVal, args)
+	}
+	if o.realm != rt.realmIdx {
+		return rt.callCrossRealm(o.realm, fnVal, thisVal, args)
 	}
 	if o.native != nil {
 		rt.frameDepth++

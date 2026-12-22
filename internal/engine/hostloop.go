@@ -359,13 +359,13 @@ func (rt *Runtime) fireDueTimers() bool {
 		}
 		now := time.Now()
 		best := -1
-		for i := range rt.macrotasks {
-			t := &rt.macrotasks[i]
+		for i := range rt.agent.macrotasks {
+			t := &rt.agent.macrotasks[i]
 			if t.cancelled || t.deadline.After(now) {
 				continue
 			}
-			if best < 0 || t.deadline.Before(rt.macrotasks[best].deadline) ||
-				(t.deadline.Equal(rt.macrotasks[best].deadline) && t.seq < rt.macrotasks[best].seq) {
+			if best < 0 || t.deadline.Before(rt.agent.macrotasks[best].deadline) ||
+				(t.deadline.Equal(rt.agent.macrotasks[best].deadline) && t.seq < rt.agent.macrotasks[best].seq) {
 				best = i
 			}
 		}
@@ -373,21 +373,21 @@ func (rt *Runtime) fireDueTimers() bool {
 			rt.dropCancelledTimers()
 			return fired
 		}
-		t := rt.macrotasks[best]
+		t := rt.agent.macrotasks[best]
 		if t.period > 0 {
 			// setInterval re-arms from the deadline it was due at, not from now, so
 			// a callback that takes longer than the period does not push the whole
 			// series later and later. A run that fell far behind is not replayed:
 			// the next deadline is at least one period from now.
-			rt.timerSeq++
+			rt.agent.timerSeq++
 			d := t.deadline.Add(time.Duration(t.period) * time.Millisecond)
 			if !d.After(now) {
 				d = now.Add(time.Duration(t.period) * time.Millisecond)
 			}
-			rt.macrotasks[best].deadline = d
-			rt.macrotasks[best].seq = rt.timerSeq
+			rt.agent.macrotasks[best].deadline = d
+			rt.agent.macrotasks[best].seq = rt.agent.timerSeq
 		} else {
-			rt.macrotasks = append(rt.macrotasks[:best], rt.macrotasks[best+1:]...)
+			rt.agent.macrotasks = append(rt.agent.macrotasks[:best], rt.agent.macrotasks[best+1:]...)
 		}
 		hold := rt.holdInFlight(t.args, t.fn)
 		rt.callValue(t.fn, mkundef(), t.args)
@@ -402,14 +402,14 @@ func (rt *Runtime) fireDueTimers() bool {
 // clock a cancelled entry is skipped and forgotten when the loop ends; a
 // long-lived real-clock loop would otherwise accumulate them for its whole life.
 func (rt *Runtime) dropCancelledTimers() {
-	live := rt.macrotasks[:0]
-	for _, t := range rt.macrotasks {
+	live := rt.agent.macrotasks[:0]
+	for _, t := range rt.agent.macrotasks {
 		if !t.cancelled {
 			live = append(live, t)
 		}
 	}
-	clear(rt.macrotasks[len(live):])
-	rt.macrotasks = live
+	clear(rt.agent.macrotasks[len(live):])
+	rt.agent.macrotasks = live
 }
 
 // nextTimerDeadline returns when the earliest live timer is due, and whether any
@@ -420,8 +420,8 @@ func (rt *Runtime) dropCancelledTimers() {
 // itself be what keeps the loop running. So the deadline covers every timer and
 // the "is there work" answer covers only the ref'd ones.
 func (rt *Runtime) nextTimerDeadline() (next time.Time, hasTimer, keepAlive bool) {
-	for i := range rt.macrotasks {
-		t := &rt.macrotasks[i]
+	for i := range rt.agent.macrotasks {
+		t := &rt.agent.macrotasks[i]
 		if t.cancelled {
 			continue
 		}
@@ -444,9 +444,9 @@ func (rt *Runtime) nextTimerDeadline() (next time.Time, hasTimer, keepAlive bool
 // after the stream had finished.
 func (rt *Runtime) UnrefTimer(id float64, unref bool) {
 	n := uint64(id)
-	for i := range rt.macrotasks {
-		if rt.macrotasks[i].id == n {
-			rt.macrotasks[i].unref = unref
+	for i := range rt.agent.macrotasks {
+		if rt.agent.macrotasks[i].id == n {
+			rt.agent.macrotasks[i].unref = unref
 			return
 		}
 	}

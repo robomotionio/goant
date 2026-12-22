@@ -78,27 +78,7 @@ func (rt *Runtime) initSharedArrayBuffer() {
 		return mkundef(), nil
 	})
 	rt.defMethod(po, "slice", 2, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		o, e := rt.sharedBuf(this, "slice")
-		if e != nil {
-			return mkundef(), e
-		}
-		n := len(o.abuf)
-		start := rt.relativeIndex(arg(args, 0), n)
-		end := n
-		if !arg(args, 1).IsUndefined() {
-			end = rt.relativeIndex(arg(args, 1), n)
-		}
-		if end < start {
-			end = start
-		}
-		nb := rt.newObject(proto)
-		no := rt.objPtr(nb)
-		no.abObj, no.extend().abShared = true, true
-		no.abuf = make([]byte, end-start)
-		no.extend().abMax = end - start
-		rt.chargeBytes(uint64(end - start))
-		copy(no.abuf, o.abuf[start:end])
-		return nb, nil
+		return rt.bufferSlice(this, args, true)
 	})
 	rt.setStringTag(proto, "SharedArrayBuffer")
 	// Kept because an agent that receives a broadcast has to build a

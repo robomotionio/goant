@@ -89,43 +89,84 @@ func (rt *Runtime) newStringIterator(vals []Value) Value {
 // marks the helper done; `done` is shared with the step closure so an exhausted
 // or already-returned helper does not re-close the source.
 func (rt *Runtime) newIteratorObjectE(source Value, done *bool, next func() (Value, bool, *ThrowError), held ...[]Value) Value {
-	proto := rt.iteratorProto
-	if rt.iterHelperProto != 0 {
-		proto = rt.iterHelperProto
-	}
-	v := rt.newObject(proto)
-	o := rt.objPtr(v)
-	// The step closure is the only thing referring to the source iterator and
-	// whatever else the helper carries (its `next` method, a callback, the
-	// inner iterator of a flatMap). A Go closure is opaque to the collector, so
-	// they are registered as this helper's internal slots. See holdCaptures.
-	rt.holdCaptures(v, append(held, []Value{source})...)
-	running := false // guards re-entrant next while the helper generator is executing
-	rt.defMethod(o, "next", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		if running {
-			return mkundef(), rt.typeError("Iterator helper is already running")
+	return rt.newIterHelper(next, func() *ThrowError {
+		if *done {
+			return nil
 		}
-		running = true
-		val, d, e := next()
-		running = false
+		*done = true
+		return rt.iteratorCloseE(source)
+	}, append(held, []Value{source})...)
+}
+
+// iterHelper is the state behind an Iterator Helper object: the generator the
+// spec describes each helper as, reduced to its two entry points.
+type iterHelper struct {
+	rt *Runtime // the realm that created it, which its steps run in
+	// next takes one step. close is a return completion arriving at wherever the
+	// helper is suspended, and does nothing once it has finished.
+	next  func() (Value, bool, *ThrowError)
+	close func() *ThrowError
+	// running guards re-entry: a generator that is executing cannot be resumed.
+	running bool
+}
+
+// newIterHelper creates an Iterator Helper object over next and close.
+//
+// Those closures are the only thing referring to the source iterator and
+// whatever else the helper carries (a `next` method, a callback, the inner
+// iterator of a flatMap), and a Go closure is opaque to the collector, so held
+// registers them as this helper's internal slots. See holdCaptures.
+func (rt *Runtime) newIterHelper(next func() (Value, bool, *ThrowError), close func() *ThrowError, held ...[]Value) Value {
+	v := rt.newObject(rt.iterHelperProto)
+	rt.objPtr(v).extend().helper = &iterHelper{rt: rt, next: next, close: close}
+	rt.holdCaptures(v, held...)
+	return v
+}
+
+// initIterHelperProto creates %IteratorHelperPrototype%, whose next and return
+// are shared by every helper and find their state on the receiver.
+func (rt *Runtime) initIterHelperProto() {
+	rt.iterHelperProto = rt.newObject(rt.iteratorProto)
+	rt.setStringTag(rt.iterHelperProto, "Iterator Helper")
+	po := rt.objPtr(rt.iterHelperProto)
+	helperOf := func(rt *Runtime, this Value) (*iterHelper, *ThrowError) {
+		o := rt.objPtr(this)
+		if o == nil || o.ext == nil || o.ext.helper == nil {
+			return nil, rt.typeError("Iterator Helper method called on an incompatible receiver")
+		}
+		if o.ext.helper.running {
+			return nil, rt.typeError("Iterator helper is already running")
+		}
+		return o.ext.helper, nil
+	}
+	rt.defMethod(po, "next", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+		h, e := helperOf(rt, this)
 		if e != nil {
 			return mkundef(), e
 		}
-		return rt.genResult(val, d), nil
-	})
-	rt.defMethod(o, "return", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		if running {
-			return mkundef(), rt.typeError("Iterator helper is already running")
+		var v Value
+		var done bool
+		h.running = true
+		rt.inRealm(h.rt, func() { v, done, e = h.next() })
+		h.running = false
+		if e != nil {
+			return mkundef(), e
 		}
-		if !*done {
-			*done = true
-			if e := rt.iteratorCloseE(source); e != nil {
-				return mkundef(), e
-			}
-		}
-		return rt.genResult(arg(args, 0), true), nil
+		return rt.genResult(v, done), nil
 	})
-	return v
+	rt.defMethod(po, "return", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+		h, e := helperOf(rt, this)
+		if e != nil {
+			return mkundef(), e
+		}
+		rt.inRealm(h.rt, func() { e = h.close() })
+		if e != nil {
+			return mkundef(), e
+		}
+		// The argument is not looked at: %IteratorHelperPrototype%.return takes
+		// none, and the completion it resumes with carries undefined.
+		return rt.genResult(mkundef(), true), nil
+	})
 }
 
 // iterStepValue calls a source iterator's next method and returns (value, done),
@@ -155,20 +196,13 @@ func (rt *Runtime) iterStepValue(iter, nextMethod Value) (Value, bool, *ThrowErr
 // iterHelperCallback validates the receiver (an Object) and a callback (must be
 // callable — else the source iterator is closed and a TypeError thrown), then
 // performs GetIteratorDirect, returning the source's next method and the callback.
-//
-// `realm` is the realm that DEFINED the helper, and it exists only to construct
-// the TypeErrors: the spec creates them in the built-in's realm, which is not
-// the `rt` a native is handed (that one is the caller's). Everything that
-// executes — the iterator close, the "next" read — stays on `rt`, because
-// frameDepth, thrownValue and the microtask queue are per-Runtime and running a
-// frame on another realm's stack is not a thing this engine can do.
-func (rt *Runtime) iterHelperCallback(realm *Runtime, this, cb Value, name string) (Value, Value, *ThrowError) {
+func (rt *Runtime) iterHelperCallback(this, cb Value, name string) (Value, Value, *ThrowError) {
 	if !this.IsObjectType() {
-		return mkundef(), mkundef(), realm.typeError("Iterator.prototype." + name + " called on a non-object")
+		return mkundef(), mkundef(), rt.typeError("Iterator.prototype." + name + " called on a non-object")
 	}
 	if !rt.isCallable(cb) {
 		rt.iteratorClose(this)
-		return mkundef(), mkundef(), realm.typeError("Iterator.prototype." + name + " callback is not a function")
+		return mkundef(), mkundef(), rt.typeError("Iterator.prototype." + name + " callback is not a function")
 	}
 	next, e := rt.getField(this, "next")
 	if e != nil {
@@ -368,9 +402,6 @@ func (rt *Runtime) sliceIterator(vs []Value) Value {
 // every/find). Values are materialized eagerly.
 func (rt *Runtime) initIteratorHelpers() {
 	proto := rt.objPtr(rt.iteratorProto)
-	// The realm these helpers belong to, captured because every closure below
-	// shadows `rt` with the CALLING realm. See iterHelperCallback.
-	realm := rt
 	// drain materializes an iterator via GetIteratorDirect (read "next" on the
 	// receiver and step it) rather than @@iterator: the reducer-style helpers
 	// (toArray/forEach/reduce/some/every/find) operate on `this` as the iterator
@@ -397,10 +428,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		return out, nil
 	}
 
-	// %IteratorHelperPrototype%: the [[Prototype]] of a map/filter/take/drop/
-	// flatMap result, tagged "Iterator Helper".
-	rt.iterHelperProto = rt.newObject(rt.iteratorProto)
-	rt.setStringTag(rt.iterHelperProto, "Iterator Helper")
+	rt.initIterHelperProto()
 
 	if rt.symDispose != 0 {
 		// Iterator.prototype[@@dispose] closes the iterator (calls its `return`).
@@ -475,10 +503,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		if e != nil {
 			return mkundef(), e
 		}
-		// The array is CreateArrayFromList in the built-in's realm, so
-		// `otherRealm.Iterator.prototype.toArray.call(it)` yields an
-		// otherRealm.Array. Only the [[Prototype]] differs; the pools are shared.
-		res := realm.newArray()
+		res := rt.newArray()
 		ro := rt.objPtr(res)
 		for i, v := range vs {
 			rt.arraySet(ro, uint32(i), v)
@@ -490,7 +515,7 @@ func (rt *Runtime) initIteratorHelpers() {
 	// read the source's `next` once (GetIteratorDirect), and pull one value per
 	// step. A callback that throws closes the source.
 	rt.defMethod(proto, "map", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "map")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "map")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -515,7 +540,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}, []Value{next, cb}), nil
 	})
 	rt.defMethod(proto, "filter", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "filter")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "filter")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -707,7 +732,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}, []Value{next}, buf), nil
 	})
 	rt.defMethod(proto, "flatMap", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "flatMap")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "flatMap")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -780,7 +805,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		return helper, nil
 	})
 	rt.defMethod(proto, "reduce", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "reduce")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "reduce")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -816,7 +841,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 	})
 	rt.defMethod(proto, "forEach", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "forEach")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "forEach")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -838,7 +863,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 	})
 	rt.defMethod(proto, "some", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "some")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "some")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -866,7 +891,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 	})
 	rt.defMethod(proto, "every", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "every")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "every")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -894,7 +919,7 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 	})
 	rt.defMethod(proto, "find", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		next, cb, e := rt.iterHelperCallback(realm, this, arg(args, 0), "find")
+		next, cb, e := rt.iterHelperCallback(this, arg(args, 0), "find")
 		if e != nil {
 			return mkundef(), e
 		}
@@ -987,7 +1012,42 @@ func (rt *Runtime) initIteratorHelpers() {
 	proto.defineAccessor("constructor", ctorGet, ctorSet, true, true, attrConfigurable)
 	// %WrapForValidIteratorPrototype%: the shared [[Prototype]] of the wrappers
 	// Iterator.from returns for a foreign iterator (chains to %Iterator.prototype%).
+	// Its next and return are shared too, and find the [[Iterated]] record in the
+	// receiver's slots.
 	wrapProto := rt.newObject(rt.iteratorProto)
+	wpo := rt.objPtr(wrapProto)
+	iterated := func(rt *Runtime, this Value) (iter, next Value, e *ThrowError) {
+		if o := rt.objPtr(this); o != nil {
+			if it := o.getSlot(slotIterated); it.IsObjectLike() {
+				return it, o.getSlot(slotIteratedNext), nil
+			}
+		}
+		return mkundef(), mkundef(), rt.typeError("Wrap for valid Iterator method called on an incompatible receiver")
+	}
+	rt.defMethod(wpo, "next", 0, func(rt *Runtime, this Value, _ []Value) (Value, *ThrowError) {
+		it, next, e := iterated(rt, this)
+		if e != nil {
+			return mkundef(), e
+		}
+		return rt.callValue(next, it, nil)
+	})
+	rt.defMethod(wpo, "return", 0, func(rt *Runtime, this Value, _ []Value) (Value, *ThrowError) {
+		it, _, e := iterated(rt, this)
+		if e != nil {
+			return mkundef(), e
+		}
+		rf, e := rt.getField(it, "return")
+		if e != nil {
+			return mkundef(), e
+		}
+		if rf.IsNullish() {
+			return rt.genResult(mkundef(), true), nil
+		}
+		if !rt.isCallable(rf) {
+			return mkundef(), rt.typeError("Iterator.from: return is not callable")
+		}
+		return rt.callValue(rf, it, nil)
+	})
 	rt.defMethod(cobj, "from", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		O := arg(args, 0)
 		// GetIteratorFlattenable(O, iterate-string-primitives): non-object non-string
@@ -1024,31 +1084,20 @@ func (rt *Runtime) initIteratorHelpers() {
 			return mkundef(), e
 		}
 		// An iterator that already inherits %Iterator.prototype% is returned as-is.
-		if rt.hasInProtoChain(iterator, rt.iteratorProto) {
+		// OrdinaryHasInstance, so a Proxy in the chain is asked.
+		has, e := rt.ordinaryHasInstance(ctor, iterator)
+		if e != nil {
+			return mkundef(), e
+		}
+		if has {
 			return iterator, nil
 		}
-		// Otherwise wrap it so the Iterator helpers apply. next() forwards to the
-		// captured next method; return() forwards to the underlying iterator's
-		// return (undefined → a done result).
+		// Otherwise wrap it so the Iterator helpers apply: next() forwards to the
+		// next method just read, return() to whatever the iterator's is by then.
 		w := rt.newObject(wrapProto)
 		wo := rt.objPtr(w)
-		itr, nm := iterator, nextMethod
-		rt.defMethod(wo, "next", 0, func(rt *Runtime, _ Value, _ []Value) (Value, *ThrowError) {
-			return rt.callValue(nm, itr, nil)
-		})
-		rt.defMethod(wo, "return", 0, func(rt *Runtime, _ Value, _ []Value) (Value, *ThrowError) {
-			rf, e := rt.getField(itr, "return")
-			if e != nil {
-				return mkundef(), e
-			}
-			if rf.IsNullish() {
-				return rt.genResult(mkundef(), true), nil
-			}
-			if !rt.isCallable(rf) {
-				return mkundef(), rt.typeError("Iterator.from: return is not callable")
-			}
-			return rt.callValue(rf, itr, nil)
-		})
+		wo.setSlot(slotIterated, iterator)
+		wo.setSlot(slotIteratedNext, nextMethod)
 		return w, nil
 	})
 	rt.defMethod(cobj, "concat", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
@@ -1076,7 +1125,6 @@ func (rt *Runtime) initIteratorHelpers() {
 		}
 		idx := 0
 		done := false
-		running := false // guards against re-entrant next/return (generator "executing")
 		// The open inner iterator and its `next`, in a slice rather than two
 		// captured variables: they are reassigned per segment, so a snapshot
 		// taken at creation would go stale. inner[0] is 0 when none is open.
@@ -1118,44 +1166,23 @@ func (rt *Runtime) initIteratorHelpers() {
 			}
 			return mkundef(), true, nil
 		}
-		proto := rt.iteratorProto
-		if rt.iterHelperProto != 0 {
-			proto = rt.iterHelperProto
-		}
-		hv := rt.newObject(proto)
-		ho := rt.objPtr(hv)
-		rt.holdCaptures(hv, held, inner)
-		rt.defMethod(ho, "next", 0, func(rt *Runtime, _ Value, _ []Value) (Value, *ThrowError) {
-			if running {
-				return mkundef(), rt.typeError("Iterator.concat generator is already running")
-			}
-			running = true
-			val, d, e := next()
-			running = false
-			if e != nil {
-				return mkundef(), e
-			}
-			return rt.genResult(val, d), nil
-		})
-		rt.defMethod(ho, "return", 0, func(rt *Runtime, _ Value, args []Value) (Value, *ThrowError) {
-			if running {
-				return mkundef(), rt.typeError("Iterator.concat generator is already running")
-			}
+		var h *iterHelper
+		hv := rt.newIterHelper(next, func() *ThrowError {
 			// Forward Return to the currently-open inner iterator only; before the
 			// first segment starts or after exhaustion there is nothing to close.
-			if !done {
-				done = true
-				if inner[0] != 0 {
-					running = true
-					e := rt.iteratorCloseE(inner[0])
-					running = false
-					if e != nil {
-						return mkundef(), e
-					}
-				}
+			if done {
+				return nil
 			}
-			return rt.genResult(arg(args, 0), true), nil
-		})
+			done = true
+			if inner[0] == 0 {
+				return nil
+			}
+			h.running = true
+			e := rt.iteratorCloseE(inner[0])
+			h.running = false
+			return e
+		}, held, inner)
+		h = rt.objPtr(hv).ext.helper
 		return hv, nil
 	})
 	rt.defMethod(cobj, "zip", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
@@ -1442,7 +1469,6 @@ func (rt *Runtime) newZipIterator(iters, nexts []Value, mode string, padding []V
 	openCount := iterCount
 	isNull := make([]bool, iterCount) // longest: exhausted → yields padding[i]
 	done := false
-	running := false
 	yielded := false // true once a value has been yielded (suspended-yield vs -start)
 
 	// closeRemaining closes every still-open iterator except `skip`, in reverse
@@ -1525,76 +1551,25 @@ func (rt *Runtime) newZipIterator(iters, nexts []Value, mode string, padding []V
 		return finish(results), false, nil
 	}
 
-	proto := rt.iteratorProto
-	if rt.iterHelperProto != 0 {
-		proto = rt.iterHelperProto
-	}
-	hv := rt.newObject(proto)
-	ho := rt.objPtr(hv)
+	var h *iterHelper
 	// The sub-iterators, their `next` methods and the padding exist only inside
-	// the closures below, which the collector cannot look into. See holdCaptures.
-	rt.holdCaptures(hv, iters, nexts, padding)
-	rt.defMethod(ho, "next", 0, func(rt *Runtime, _ Value, _ []Value) (Value, *ThrowError) {
-		if running {
-			return mkundef(), rt.typeError("Iterator.zip generator is already running")
-		}
-		running = true
-		val, d, e := next()
-		running = false
-		if e != nil {
-			return mkundef(), e
-		}
-		return rt.genResult(val, d), nil
-	})
-	rt.defMethod(ho, "return", 0, func(rt *Runtime, _ Value, args []Value) (Value, *ThrowError) {
-		if running {
-			return mkundef(), rt.typeError("Iterator.zip generator is already running")
-		}
+	// these closures, which the collector cannot look into. See holdCaptures.
+	hv := rt.newIterHelper(next, func() *ThrowError {
 		// A return from suspended-start moves straight to "completed", so a
 		// re-entrant next/return during the close observes a done generator. A
 		// return from suspended-yield resumes the body ("executing"), so a
 		// re-entrant call during the close is a TypeError (running guard).
-		if !done {
-			done = true
-			if yielded {
-				running = true
-			}
-			ce := closeRemaining(-1, nil)
-			running = false
-			if ce != nil {
-				return mkundef(), ce
-			}
+		if done {
+			return nil
 		}
-		return rt.genResult(arg(args, 0), true), nil
-	})
+		done = true
+		h.running = yielded
+		e := closeRemaining(-1, nil)
+		h.running = false
+		return e
+	}, iters, nexts, padding)
+	h = rt.objPtr(hv).ext.helper
 	return hv
-}
-
-// wrapIterator wraps a raw iterator (an object with a next method) so it
-// inherits %IteratorPrototype% and thus the Iterator helpers, delegating
-// next()/return() to the underlying iterator (%WrapForValidIteratorPrototype%).
-func (rt *Runtime) wrapIterator(src Value) Value {
-	wrap := rt.newObject(rt.iteratorProto)
-	o := rt.objPtr(wrap)
-	rt.holdCaptures(wrap, []Value{src})
-	rt.defMethod(o, "next", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		nx, e := rt.getField(src, "next")
-		if e != nil {
-			return mkundef(), e
-		}
-		return rt.callValue(nx, src, args)
-	})
-	rt.defMethod(o, "return", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
-		rf, e := rt.getField(src, "return")
-		if e != nil {
-			return mkundef(), e
-		}
-		if rt.isCallable(rf) {
-			return rt.callValue(rf, src, args)
-		}
-		return rt.genResult(arg(args, 0), true), nil
-	})
-	return wrap
 }
 
 // newIteratorObject wraps a producer closure as a spec IteratorResult-yielding

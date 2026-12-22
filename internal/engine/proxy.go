@@ -28,7 +28,7 @@ func (rt *Runtime) newProxy(target, handler Value) (Value, *ThrowError) {
 	// its `set` trap, which the array fast path only consults when this flag is
 	// set. Monotonic and over-approximate by design: a false positive costs one
 	// chain walk.
-	rt.indexedProtoIntercept = true
+	rt.noteIndexedIntercept()
 	// A proxy is callable/constructable iff its target is.
 	if rt.isCallable(target) {
 		o.flags.isCallable = true
@@ -563,10 +563,18 @@ func (rt *Runtime) proxyGetOwnPropertyDescriptor(p *proxyState, key Value) (Valu
 		}
 		// Normalize (ToPropertyDescriptor + CompletePropertyDescriptor +
 		// FromPropertyDescriptor) so absent fields default per spec.
-		completed := rt.completeDescriptor(res)
+		completed, e := rt.completeDescriptor(res)
+		if e != nil {
+			return mkundef(), e
+		}
 		// A brand-new property can't be reported on a non-extensible target.
 		if !texists && !rt.targetExtensible(p.target) {
 			return mkundef(), rt.typeError("'getOwnPropertyDescriptor' on proxy: trap reported a new property on a non-extensible target")
+		}
+		// IsCompatiblePropertyDescriptor: what is reported must be a state the
+		// target's property could be brought to.
+		if texists && !rt.descIsCompatible(completed, td) {
+			return mkundef(), rt.typeError("'getOwnPropertyDescriptor' on proxy: trap returned a descriptor that is incompatible with the property in the proxy target")
 		}
 		// A non-configurable report requires an existing non-configurable target
 		// property; a non-writable report additionally requires non-writable.

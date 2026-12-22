@@ -66,7 +66,7 @@ func (rt *Runtime) wrapRealmFunction(other *Runtime, fn Value) Value {
 			}
 			inner = append(inner, mv)
 		}
-		res, e := other.callValue(fn, mkundef(), inner)
+		res, e := rt.callValue(fn, mkundef(), inner)
 		if e != nil {
 			// An error must not escape as the other realm's object: it is
 			// re-thrown as a TypeError belonging to this realm.
@@ -113,22 +113,22 @@ func (rt *Runtime) initShadowRealmBuiltin() {
 			return mkundef(), rt.typeError("Constructor ShadowRealm requires 'new'")
 		}
 		o := rt.objPtr(this)
-		if rt.shadowRealms == nil {
-			rt.shadowRealms = map[*object]*shadowRealm{}
+		if rt.agent.shadowRealms == nil {
+			rt.agent.shadowRealms = map[*object]*shadowRealm{}
 		}
 		// A ShadowRealm is a realm of the SAME agent: it shares the value pools,
 		// the interned strings, the well-known symbols and the Symbol.for registry
 		// (all per-agent in the spec) while getting its own global and intrinsics.
-		rt.shadowRealms[o] = &shadowRealm{rt: rt.NewRealm()}
+		rt.agent.shadowRealms[o] = &shadowRealm{rt: rt.NewRealm()}
 		return this, nil
 	})
 
 	realmOf := func(this Value) (*shadowRealm, *ThrowError) {
 		o := rt.objPtr(this)
-		if o == nil || rt.shadowRealms[o] == nil {
+		if o == nil || rt.agent.shadowRealms[o] == nil {
 			return nil, rt.typeError("ShadowRealm.prototype method called on an incompatible receiver")
 		}
-		return rt.shadowRealms[o], nil
+		return rt.agent.shadowRealms[o], nil
 	}
 
 	rt.defMethod(po, "evaluate", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
@@ -152,8 +152,9 @@ func (rt *Runtime) initShadowRealmBuiltin() {
 		if _, perr := parseMode("<shadowrealm>", srcText, false, false); perr != nil {
 			return mkundef(), rt.syntaxError(perr.Error())
 		}
-		v, terr := sr.rt.evalInGlobalScope(srcText, false)
-		sr.rt.runEventLoop()
+		var v Value
+		var terr *ThrowError
+		rt.inRealm(sr.rt, func() { v, terr = sr.rt.evalInGlobalScope(srcText, false) })
 		if terr != nil {
 			name, msg := "", ""
 			if nv, e2 := sr.rt.getField(terr.Value, "name"); e2 == nil && nv.IsString() {

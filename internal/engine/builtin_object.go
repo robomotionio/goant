@@ -961,7 +961,11 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		return rt.typeError("Object.defineProperty called on non-object")
 	}
 	if o.proxy != nil {
-		return rt.proxyDefineProperty(o.proxy, key, descVal)
+		desc, e := rt.normalizeDescriptor(descVal)
+		if e != nil {
+			return e
+		}
+		return rt.proxyDefineProperty(o.proxy, key, desc)
 	}
 	// Integer-indexed exotic [[DefineOwnProperty]]: any canonical numeric key is
 	// an element key, defined through the buffer and never as an ordinary named
@@ -1154,7 +1158,7 @@ func (rt *Runtime) objectDefinePropertyKey(obj Value, key Value, descVal Value) 
 		resultIsAccessor := hasGet || hasSet || (existing.exists && existing.isAccessor && !hasVal && !hasW)
 		if resultIsAccessor || !writable {
 			if _, isIdx := canonicalIndex(name); isIdx {
-				rt.indexedProtoIntercept = true
+				rt.noteIndexedIntercept()
 			}
 		}
 	}
@@ -1415,37 +1419,80 @@ func (rt *Runtime) descriptorToObject(d ownDesc) Value {
 	return obj
 }
 
-// completeDescriptor round-trips a user descriptor object through
-// ToPropertyDescriptor + CompletePropertyDescriptor + FromPropertyDescriptor,
-// yielding a fresh object with every field present (absent fields defaulted).
-func (rt *Runtime) completeDescriptor(desc Value) Value {
-	has := func(name string) bool { return rt.hasProp(desc, name) }
-	get := func(name string) Value { v, _ := rt.getField(desc, name); return v }
-	isAccessor := has("get") || has("set")
-	var d ownDesc
-	d.isAccessor = isAccessor
-	if isAccessor {
-		if has("get") {
-			d.getter = get("get")
-		} else {
-			d.getter = mkundef()
-		}
-		if has("set") {
-			d.setter = get("set")
-		} else {
-			d.setter = mkundef()
-		}
-	} else {
-		if has("value") {
-			d.value = get("value")
-		} else {
-			d.value = mkundef()
-		}
-		d.writable = has("writable") && rt.toBoolean(get("writable"))
+// normalizeDescriptor round-trips a user descriptor object through
+// ToPropertyDescriptor + FromPropertyDescriptor: the fields it has, read once
+// each in the specified order (observable through a getter or a Proxy), checked,
+// and put on a fresh ordinary object that nothing can observe being read again.
+func (rt *Runtime) normalizeDescriptor(desc Value) (Value, *ThrowError) {
+	if !desc.IsObjectLike() {
+		return mkundef(), rt.typeError("Property description must be an object")
 	}
-	d.enumerable = has("enumerable") && rt.toBoolean(get("enumerable"))
-	d.configable = has("configurable") && rt.toBoolean(get("configurable"))
-	return rt.descriptorToObject(d)
+	var vals [6]Value
+	var has [6]bool
+	for i, name := range [6]string{"enumerable", "configurable", "value", "writable", "get", "set"} {
+		h, e := rt.hasPropE(desc, name)
+		if e != nil {
+			return mkundef(), e
+		}
+		if !h {
+			continue
+		}
+		v, e := rt.getField(desc, name)
+		if e != nil {
+			return mkundef(), e
+		}
+		switch i {
+		case 0, 1, 3:
+			v = mkbool(rt.toBoolean(v))
+		case 4, 5:
+			if !v.IsUndefined() && !rt.isCallable(v) {
+				return mkundef(), rt.typeError("Getter and setter must be functions")
+			}
+		}
+		vals[i], has[i] = v, true
+	}
+	if (has[4] || has[5]) && (has[2] || has[3]) {
+		return mkundef(), rt.typeError("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+	}
+	out := rt.newPlainObject()
+	o := rt.objPtr(out)
+	for _, f := range [6]struct {
+		i    int
+		name string
+	}{{2, "value"}, {3, "writable"}, {4, "get"}, {5, "set"}, {0, "enumerable"}, {1, "configurable"}} {
+		if has[f.i] {
+			o.defineOwn(f.name, vals[f.i], attrDefault)
+		}
+	}
+	return out, nil
+}
+
+// completeDescriptor is normalizeDescriptor followed by
+// CompletePropertyDescriptor: a fresh object with every field present, absent
+// ones defaulted.
+func (rt *Runtime) completeDescriptor(desc Value) (Value, *ThrowError) {
+	desc, e := rt.normalizeDescriptor(desc)
+	if e != nil {
+		return mkundef(), e
+	}
+	do := rt.objPtr(desc)
+	get := func(name string) Value {
+		if v, ok := do.getOwn(name); ok {
+			return v
+		}
+		return mkundef()
+	}
+	_, g := do.getOwn("get")
+	_, st := do.getOwn("set")
+	return rt.descriptorToObject(ownDesc{
+		isAccessor: g || st,
+		getter:     get("get"),
+		setter:     get("set"),
+		value:      get("value"),
+		writable:   rt.toBoolean(get("writable")),
+		enumerable: rt.toBoolean(get("enumerable")),
+		configable: rt.toBoolean(get("configurable")),
+	}), nil
 }
 
 func (rt *Runtime) makeDataDescriptor(v Value, w, e, c bool) Value {

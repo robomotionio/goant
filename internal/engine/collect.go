@@ -1215,6 +1215,11 @@ func (rt *Runtime) markAgentLiveEntries() {
 	if a == nil {
 		return
 	}
+	for o, cells := range a.finRegistries {
+		if rt.objAlive(o) {
+			rt.traceAny(reflect.ValueOf(cells))
+		}
+	}
 	for o, st := range a.arrIterStates {
 		if rt.objAlive(o) {
 			rt.markValue(st.src)
@@ -1240,11 +1245,6 @@ func (rt *Runtime) markAgentLiveEntries() {
 // markRealmLiveEntries settles one realm's weak tables. The marks belong to the
 // Runtime driving the collection, the tables to the realm being scanned.
 func (rt *Runtime) markRealmLiveEntries(r *Runtime) {
-	for o, cells := range r.finRegistries {
-		if rt.objAlive(o) {
-			rt.traceAny(reflect.ValueOf(cells))
-		}
-	}
 	for o, groups := range r.natCaptures {
 		if rt.objAlive(o) {
 			for _, g := range groups {
@@ -1265,6 +1265,16 @@ func (rt *Runtime) dropAgentDeadEntries() {
 	a := rt.agent
 	if a == nil {
 		return
+	}
+	for o := range a.finRegistries {
+		if !rt.objAlive(o) {
+			delete(a.finRegistries, o)
+		}
+	}
+	for o := range a.shadowRealms {
+		if !rt.objAlive(o) {
+			delete(a.shadowRealms, o)
+		}
 	}
 	for o := range a.arrIterStates {
 		if !rt.objAlive(o) {
@@ -1289,11 +1299,6 @@ func (rt *Runtime) dropAgentDeadEntries() {
 }
 
 func (rt *Runtime) dropRealmDeadEntries(r *Runtime) {
-	for o := range r.finRegistries {
-		if !rt.objAlive(o) {
-			delete(r.finRegistries, o)
-		}
-	}
 	for o := range r.natCaptures {
 		if !rt.objAlive(o) {
 			delete(r.natCaptures, o)

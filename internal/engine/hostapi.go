@@ -54,9 +54,8 @@ func (rt *Runtime) EnableHostAPI() {
 	// createRealm(): a second realm on the same value pools — a fresh global with
 	// its own intrinsics, while objects still pass freely between the two. A host
 	// capability, like evalScript, and the one Test262's $262.createRealm needs.
-	// The returned object carries the new realm's global and an evalScript bound
-	// to IT (a native is otherwise handed the CALLING runtime, which would compile
-	// into the wrong realm).
+	// What it returns is the new realm's own $262, whose functions belong to that
+	// realm and so run in it.
 	//
 	// The new realm gets the host API too. A realm reached through this one was
 	// created by a caller that already holds the grant, so withholding it there
@@ -65,19 +64,7 @@ func (rt *Runtime) EnableHostAPI() {
 	g.defineOwn("createRealm", rt.newNativeFunc("createRealm", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		realm := rt.NewRealm()
 		realm.EnableHostAPI()
-		out := rt.newObject(rt.objectProto)
-		oo := rt.objPtr(out)
-		oo.defineOwn("global", realm.global, attrWritable|attrEnumerable|attrConfigurable)
-		oo.defineOwn("evalScript", rt.newNativeFunc("evalScript", 1, func(caller *Runtime, this Value, args []Value) (Value, *ThrowError) {
-			sv, e := caller.toStringValue(arg(args, 0))
-			if e != nil {
-				return mkundef(), e
-			}
-			return realm.evalScriptSource(string(caller.strBytes(sv)))
-		}), attrWritable|attrEnumerable|attrConfigurable)
-		cr, _ := realm.getField(realm.global, "createRealm")
-		oo.defineOwn("createRealm", cr, attrWritable|attrEnumerable|attrConfigurable)
-		return out, nil
+		return realm.host262Object(), nil
 	}), attrWritable|attrConfigurable)
 
 	// $262: the object Test262 expects a host to provide. Every capability it

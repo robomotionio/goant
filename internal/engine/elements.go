@@ -535,6 +535,14 @@ func (rt *Runtime) setElement(obj Value, key, v Value) *ThrowError {
 	return e
 }
 
+// noteIndexedIntercept sets indexedProtoIntercept in every realm of the agent:
+// the object that intercepts may be reached from any of them.
+func (rt *Runtime) noteIndexedIntercept() {
+	if !rt.indexedProtoIntercept {
+		rt.forEachRealm(func(r *Runtime) { r.indexedProtoIntercept = true })
+	}
+}
+
 // inheritedIndexedSet handles the OrdinarySet case where an index is not an own
 // property of the receiver but the prototype chain (walked from `start`) holds
 // an interceptor for it: an accessor (invoke its setter, or reject when
