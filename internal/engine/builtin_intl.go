@@ -738,9 +738,9 @@ func (rt *Runtime) initIntl() {
 	// Segments and its iterator are ordinary objects with their own
 	// prototypes, built once and shared: `segment()` hands back an object
 	// whose state is three slots and whose behaviour is all here.
-	segIterProto := rt.newObject(rt.iteratorProto)
-	rt.setStringTag(segIterProto, "Segmenter String Iterator")
-	rt.defMethod(rt.objPtr(segIterProto), "next", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+	rt.segIterProto = rt.newObject(rt.iteratorProto)
+	rt.setStringTag(rt.segIterProto, "Segmenter String Iterator")
+	rt.defMethod(rt.objPtr(rt.segIterProto), "next", 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		o := rt.objPtr(this)
 		if o == nil || !o.getSlot(slotSegmentsOpts).IsString() {
 			return mkundef(), rt.typeError("not a Segment Iterator")
@@ -757,8 +757,8 @@ func (rt *Runtime) initIntl() {
 		return rt.genResult(rt.segmentData(input, units, pos, end, wordLike, opts.granularity), false), nil
 	})
 
-	segmentsProto := rt.newObject(rt.objectProto)
-	spo := rt.objPtr(segmentsProto)
+	rt.segmentsProto = rt.newObject(rt.objectProto)
+	spo := rt.objPtr(rt.segmentsProto)
 	rt.defMethod(spo, "containing", 1, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
 		o := rt.objPtr(this)
 		if o == nil || !o.getSlot(slotSegmentsOpts).IsString() {
@@ -782,7 +782,7 @@ func (rt *Runtime) initIntl() {
 		if o == nil || !o.getSlot(slotSegmentsOpts).IsString() {
 			return mkundef(), rt.typeError("not a Segments object")
 		}
-		it := rt.newObject(segIterProto)
+		it := rt.newObject(rt.segIterProto)
 		ito := rt.objPtr(it)
 		ito.setSlot(slotSegmentsOpts, o.getSlot(slotSegmentsOpts))
 		ito.setSlot(slotSegmentsInput, o.getSlot(slotSegmentsInput))
@@ -810,7 +810,7 @@ func (rt *Runtime) initIntl() {
 			if e != nil {
 				return mkundef(), e
 			}
-			seg := rt.newObject(segmentsProto)
+			seg := rt.newObject(rt.segmentsProto)
 			so := rt.objPtr(seg)
 			so.setSlot(slotSegmentsOpts, rt.newString(sg.String()))
 			so.setSlot(slotSegmentsInput, s)
