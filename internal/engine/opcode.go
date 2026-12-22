@@ -287,8 +287,11 @@ const (
 	// OpGetProto replaces an object with its [[Prototype]]: GetSuperConstructor,
 	// applied to the running class before super()'s arguments are evaluated.
 	OpGetProto
+	// OpImportSourceSync is `import source x from "m"`: replaces the specifier with
+	// the source of the module it names.
+	OpImportSourceSync
 
-	NumOpcodes = 219
+	NumOpcodes = 220
 )
 
 // Per-opcode JIT metadata flags (ant OP_FLAG / SV_OPF_*).
@@ -536,6 +539,7 @@ var opTable = [NumOpcodes]opInfo{
 	OpColNum:                      {Name: "COL_NUM", Size: 5, NPop: 0, NPush: 0, Format: FmtU32, Flags: OpfJitEligible | OpfJitInlineable},
 	OpChkCtor:                     {Name: "CHK_CTOR", Size: 1, NPop: 1, NPush: 0, Format: FmtNone, Flags: 0},
 	OpGetProto:                    {Name: "GET_PROTO", Size: 1, NPop: 1, NPush: 1, Format: FmtNone, Flags: 0},
+	OpImportSourceSync:            {Name: "IMPORT_SOURCE_SYNC", Size: 1, NPop: 1, NPush: 1, Format: FmtNone, Flags: 0},
 	OpChkProto:                    {Name: "CHK_PROTO", Size: 1, NPop: 1, NPush: 0, Format: FmtNone, Flags: 0},
 }
 

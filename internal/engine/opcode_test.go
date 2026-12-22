@@ -3,8 +3,8 @@ package engine
 import "testing"
 
 func TestOpcodeTableSanity(t *testing.T) {
-	if NumOpcodes != 219 {
-		t.Fatalf("NumOpcodes=%d want 218", NumOpcodes)
+	if NumOpcodes != 220 {
+		t.Fatalf("NumOpcodes=%d want 220", NumOpcodes)
 	}
 	if OpInvalid != 0 {
 		t.Fatal("OpInvalid must be 0")

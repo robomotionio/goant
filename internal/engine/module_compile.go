@@ -11,6 +11,7 @@ package engine
 type moduleRequest struct {
 	key      string
 	deferred bool
+	source   bool // the source phase: loaded, and neither linked nor evaluated
 }
 
 // moduleImport is one requested binding of a static import, kept so the link
@@ -21,6 +22,7 @@ type moduleImport struct {
 	importName string // "" for `import * as ns`
 	local      string
 	deferred   bool // the declaration was `import defer * as ns`
+	source     bool // the declaration was `import source x`
 }
 
 // importBinding records where a locally-bound imported name reads from.
@@ -50,7 +52,7 @@ func (c *compiler) emitImportPrologue(stmts []*Node) {
 		// instantiated and linked with the rest of the graph rather than first
 		// appearing at run time.
 		c.fn.moduleRequests = append(c.fn.moduleRequests,
-			moduleRequest{key: spec, deferred: s.Flags&importPhaseDefer != 0})
+			moduleRequest{key: spec, deferred: s.Flags&importPhaseDefer != 0, source: s.Flags&importPhaseSource != 0})
 		// The phase belongs in the hidden local's NAME, not just in the request:
 		// a file imported both ways has two namespaces, and one slot cannot hold
 		// both -- they would resolve to whichever declaration came last.
@@ -58,12 +60,18 @@ func (c *compiler) emitImportPrologue(stmts []*Node) {
 		if s.Flags&importPhaseDefer != 0 {
 			modName = "*moddefer:" + spec + "*"
 		}
+		if s.Flags&importPhaseSource != 0 {
+			modName = "*modsource:" + spec + "*"
+		}
 		slot := c.addLocal(modName, false)
 		c.emit(OpConst)
 		c.emitU32(uint32(c.constant(c.rt.internString(spec))))
-		if s.Flags&importPhaseDefer != 0 {
+		switch {
+		case s.Flags&importPhaseDefer != 0:
 			c.emit(OpImportDefer)
-		} else {
+		case s.Flags&importPhaseSource != 0:
+			c.emit(OpImportSourceSync)
+		default:
 			c.emit(OpImportSync)
 		}
 		c.emitOpU16(OpPutLocal, uint16(slot))
@@ -72,7 +80,9 @@ func (c *compiler) emitImportPrologue(stmts []*Node) {
 				continue
 			}
 			b := importBinding{modName: modName}
-			if sp.Flags&importBindNamespace == 0 {
+			// The hidden local holds what a namespace import binds, and what a source
+			// import does.
+			if sp.Flags&importBindNamespace == 0 && s.Flags&importPhaseSource == 0 {
 				b.exportName = "default"
 				if sp.Left != nil {
 					b.exportName = sp.Left.Str
@@ -85,6 +95,7 @@ func (c *compiler) emitImportPrologue(stmts []*Node) {
 			c.fn.moduleImports = append(c.fn.moduleImports, moduleImport{
 				specifier: spec, importName: b.exportName, local: sp.Right.Str,
 				deferred: s.Flags&importPhaseDefer != 0,
+				source:   s.Flags&importPhaseSource != 0,
 			})
 		}
 	}
@@ -156,6 +167,7 @@ type indirectExport struct {
 	// undefer it: the module it names still has not run, and whoever receives it
 	// is the one who may run it.
 	deferred bool
+	source   bool // a re-exported `import source` binding
 }
 
 // moduleIndirectExports maps each re-exported name to where it comes from.
@@ -207,6 +219,7 @@ func moduleRequestList(stmts []*Node) []moduleRequest {
 				// bit -- and without the kind check every `export … from` read as
 				// a deferred request and its module was linked and never run.
 				deferred: s.Kind == NImportDecl && s.Flags&importPhaseDefer != 0,
+				source:   s.Kind == NImportDecl && s.Flags&importPhaseSource != 0,
 			})
 		}
 	}

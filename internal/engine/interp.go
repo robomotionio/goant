@@ -1120,7 +1120,7 @@ running:
 						thrown = rt.typeError("Cannot initialize private field " + privDisplay(name) + " twice on the same object")
 						goto unwind
 					}
-				} else if o.proxy != nil || !o.flags.extensible {
+				} else if o.proxy != nil || !o.flags.extensible || peek().Type() == TArr || peek().Type() == TTypedArray {
 					// A field / object-literal property is installed with
 					// CreateDataPropertyOrThrow. For a Proxy receiver this must fire the
 					// defineProperty trap, and for a non-extensible/frozen target adding
@@ -1730,19 +1730,30 @@ running:
 			}
 			ip++
 		case OpImportSource:
-			// import.source() asks for the module's source rather than its
-			// namespace. This engine has no source phase, so the honest answer
-			// is a rejected promise -- handing back the namespace instead
-			// would be a different module object wearing the right shape. The
-			// specifier is still coerced first, because that is observable.
-			pop() // options
-			specifier := pop()
-			if _, e := rt.toStringValue(specifier); e != nil {
+			// import.source(spec, options): a dynamic import that settles with the
+			// module's source.
+			srcOptions := pop()
+			srcSpec := pop()
+			switch spec, e := rt.toStringValue(srcSpec); {
+			case e != nil:
 				push(rt.rejectedPromise(e.Value))
-			} else {
-				push(rt.rejectedPromise(rt.syntaxError(
-					"import.source is not supported: this module has no source phase").Value))
+			default:
+				typ, oe := rt.validateImportOptions(srcOptions)
+				if oe != nil {
+					push(rt.rejectedPromise(oe.Value))
+				} else {
+					push(rt.importModuleSourceDynamic(joinModuleKey(rt.strGo(spec), typ), fn.filename))
+				}
 			}
+			ip++
+		case OpImportSourceSync:
+			spec := pop()
+			src, e := rt.importModuleSource(rt.strGo(spec), fn.filename)
+			if e != nil {
+				thrown = e
+				goto unwind
+			}
+			push(src)
 			ip++
 		case OpImportSync:
 			// Static import: load the requested module and leave its namespace

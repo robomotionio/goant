@@ -1088,6 +1088,11 @@ func (rt *Runtime) defineMethodComputed(target, key, accFn Value, flags byte) *T
 	if e != nil {
 		return e
 	}
+	if flags == 3 && (o.proxy != nil || !o.flags.extensible || target.Type() == TArr || target.Type() == TTypedArray) {
+		// A class field can be defined on anything a base constructor returned, and
+		// on these CreateDataPropertyOrThrow is not just adding a slot.
+		return rt.createDataProperty(target, k, accFn)
+	}
 	if k.IsSymbol() {
 		sym := k.handle()
 		if flags == 3 { // enumerable own data property (CreateDataProperty)

@@ -335,6 +335,10 @@ type Runtime struct {
 	// moduleSources holds source the resolver supplied itself, for a module that
 	// is not on disk at all: an embedded bundle, a generated shim, a string.
 	moduleSources map[string]string
+	// hostSources names the host's modules that have a source, by specifier, with
+	// the class each one's source is of. See ProvideModuleSource.
+	hostSources              map[string]string
+	abstractModuleSourceCtor Value // %AbstractModuleSource%, once asked for
 	// asyncEvalOrder hands out [[AsyncEvaluationOrder]] numbers: the sequence in
 	// which modules started waiting, which orders the ones a single completion
 	// makes runnable together.

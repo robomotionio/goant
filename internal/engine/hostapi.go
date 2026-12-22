@@ -128,6 +128,11 @@ func (rt *Runtime) EnableHostAPI() {
 			return dda, nil
 		}), mkundef(), true, false, attrEnumerable|attrConfigurable)
 
+	// AbstractModuleSource: an intrinsic with no other way to reach it, and the
+	// one module with a source for it to be the base class of.
+	ho.defineOwn("AbstractModuleSource", rt.abstractModuleSource(), attrWritable|attrEnumerable|attrConfigurable)
+	rt.ProvideModuleSource("<module source>", "ModuleSource")
+
 	// detachArrayBuffer(buffer): the suite's way of reaching DetachArrayBuffer,
 	// which JavaScript itself can only do by transferring the bytes away.
 	ho.defineOwn("detachArrayBuffer", rt.newNativeFunc("detachArrayBuffer", 1,

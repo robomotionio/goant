@@ -46,6 +46,7 @@ type moduleRecord struct {
 	exports   map[string]int
 	indirect  map[string]indirectExport // `export … from` re-exports
 	starFrom  []string                  // specifiers of `export * from` re-exports
+	source    Value                     // [[ModuleSource]]; 0 when it has none
 	namespace Value
 	hasNS     bool // namespace built; the zero Value decodes as 0, not undefined
 	// deferredNS is the namespace an `import defer` hands back -- a different
@@ -87,6 +88,14 @@ func (m *moduleRecord) root() *moduleRecord {
 		return m.cycleRoot
 	}
 	return m
+}
+
+// sccEvaluated is IsModuleSCCEvaluated: the module is done and so is everything
+// it is in a cycle with. A module that has run itself can still be waiting for
+// another member's top-level await.
+func (m *moduleRecord) sccEvaluated() bool {
+	s := m.root().status
+	return s == modEvaluated || s == modErrored
 }
 
 // exportValue reads an export's current value. A lexical binding that has not
@@ -164,6 +173,9 @@ func (rt *Runtime) resolveExport(m *moduleRecord, name string, seen map[string]b
 		if !ok {
 			return exportTarget{}, false
 		}
+		if ind.source {
+			return exportTarget{sourceOf: dep}, false
+		}
 		if ind.importName == "*" {
 			return exportTarget{namespaceOf: dep, deferred: ind.deferred}, false
 		}
@@ -199,9 +211,12 @@ type exportTarget struct {
 	localName   string
 	namespaceOf *moduleRecord
 	deferred    bool // namespaceOf is a DEFERRED namespace
+	sourceOf    *moduleRecord
 }
 
-func (t exportTarget) found() bool { return t.owner != nil || t.namespaceOf != nil }
+func (t exportTarget) found() bool {
+	return t.owner != nil || t.namespaceOf != nil || t.sourceOf != nil
+}
 
 // moduleKeySep separates a specifier from its import "type" attribute in the
 // single string the compiler emits and the module registry keys on. The same
@@ -296,6 +311,9 @@ func (rt *Runtime) resolveSpecifier(key, referrer string) string {
 		}
 	}
 	spec, typ := splitModuleKey(key)
+	if _, ok := rt.hostSources[spec]; ok {
+		return key // not a path
+	}
 	referrer, _ = splitModuleKey(referrer)
 	if filepath.IsAbs(spec) {
 		return joinModuleKey(filepath.Clean(spec), typ)
@@ -372,17 +390,23 @@ func (rt *Runtime) loadModule(spec, referrer string) (*moduleRecord, *ThrowError
 // is different — that is a load failure, and its TypeError is what a dynamic
 // import must reject with.
 func (rt *Runtime) instantiateModule(spec, referrer string) (*moduleRecord, *SyntaxError, *ThrowError) {
-	if e := rt.hostResolve(spec, referrer); e != nil {
-		return nil, nil, e
+	if _, ok := rt.hostSources[spec]; !ok {
+		if e := rt.hostResolve(spec, referrer); e != nil {
+			return nil, nil, e
+		}
 	}
 	path := rt.resolveSpecifier(spec, referrer)
 	if rt.modules == nil {
 		rt.modules = map[string]*moduleRecord{}
 	}
 	if m, ok := rt.modules[path]; ok {
-		if m.status == modErrored {
-			return nil, nil, m.evalErr
-		}
+		// One that failed to evaluate loads all the same; whoever evaluates it, or
+		// touches its deferred namespace, is told then.
+		return m, nil, nil
+	}
+	if className, ok := rt.hostSources[path]; ok {
+		m := rt.hostSourceModule(path, className)
+		rt.modules[path] = m
 		return m, nil, nil
 	}
 	file, typ := splitModuleKey(path)
@@ -443,11 +467,21 @@ func (rt *Runtime) linkModule(m *moduleRecord, seen map[string]bool) *SyntaxErro
 		if !ok {
 			return &SyntaxError{Msg: "cannot resolve module '" + req.key + "'"}
 		}
+		if req.source {
+			// The source phase stops short of linking.
+			if _, ok := dep.moduleSourceOf(); !ok {
+				return &SyntaxError{Msg: noModuleSourceMsg(req.key)}
+			}
+			continue
+		}
 		if e := rt.linkModule(dep, seen); e != nil {
 			return e
 		}
 	}
 	for _, imp := range m.fn.moduleImports {
+		if imp.source {
+			continue
+		}
 		dep, ok := rt.modules[rt.resolveSpecifier(imp.specifier, m.path)]
 		if !ok {
 			return &SyntaxError{Msg: "cannot resolve module '" + imp.specifier + "'"}
@@ -466,6 +500,9 @@ func (rt *Runtime) linkModule(m *moduleRecord, seen map[string]bool) *SyntaxErro
 		}
 	}
 	for _, ind := range m.indirect {
+		if ind.source {
+			continue
+		}
 		dep, ok := rt.modules[rt.resolveSpecifier(ind.specifier, m.path)]
 		if !ok {
 			return &SyntaxError{Msg: "cannot resolve module '" + ind.specifier + "'"}
@@ -544,10 +581,13 @@ func (m *moduleRecord) requestedWith() []moduleRequest {
 	if m.fn == nil {
 		return nil // a synthetic module (JSON, text) requests nothing
 	}
-	out := append([]moduleRequest(nil), m.fn.moduleRequests...)
+	var out []moduleRequest
 	named := map[string]bool{}
-	for _, r := range out {
+	for _, r := range m.fn.moduleRequests {
 		named[r.key] = true
+		if !r.source { // which is neither linked nor evaluated
+			out = append(out, r)
+		}
 	}
 	// Belt and braces: every import binding and re-export is already a request,
 	// but anything that somehow is not is an eager one.
@@ -579,7 +619,7 @@ func (m *moduleRecord) requestedWith() []moduleRequest {
 // A module with a top-level await ends the walk and is itself the answer:
 // evaluating it will reach everything below it.
 func (rt *Runtime) gatherAsyncDeps(m *moduleRecord, visited map[*moduleRecord]bool) []*moduleRecord {
-	if m == nil || visited[m] || m.fn == nil || m.status.settled() {
+	if m == nil || visited[m] || m.fn == nil || m.status == modEvaluating || m.sccEvaluated() {
 		return nil
 	}
 	visited[m] = true
@@ -923,6 +963,9 @@ func (rt *Runtime) moduleNamespace(m *moduleRecord) Value {
 		}
 		t, exported := target, name
 		get := rt.newNativeFunc("get "+name, 0, func(rt *Runtime, this Value, args []Value) (Value, *ThrowError) {
+			if t.sourceOf != nil {
+				return t.sourceOf.source, nil
+			}
 			if t.namespaceOf != nil {
 				if t.deferred {
 					return rt.deferredNamespace(t.namespaceOf), nil
@@ -960,9 +1003,6 @@ func (rt *Runtime) moduleNamespace(m *moduleRecord) Value {
 // in a cycle, left it half-evaluated on purpose so the bindings are live).
 func (rt *Runtime) importModuleNamespace(spec, referrer string) (Value, *ThrowError) {
 	if m, ok := rt.modules[rt.resolveSpecifier(spec, referrer)]; ok {
-		if m.status == modErrored {
-			return mkundef(), m.evalErr
-		}
 		return rt.moduleNamespace(m), nil
 	}
 	m, e := rt.loadModule(spec, referrer)
@@ -983,9 +1023,6 @@ func (rt *Runtime) importModuleNamespaceDeferred(spec, referrer string) (Value, 
 		if m, e = rt.loadModule(spec, referrer); e != nil {
 			return mkundef(), e
 		}
-	}
-	if m.status == modErrored {
-		return mkundef(), m.evalErr
 	}
 	return rt.deferredNamespace(m), nil
 }
@@ -1142,7 +1179,7 @@ func (rt *Runtime) validateImportOptions(options Value) (string, *ThrowError) {
 		// key is one the host does not support, which the spec has it ignore.
 		if k == "type" {
 			typ = rt.strGo(v)
-			if typ != "json" && typ != "text" {
+			if typ != "json" && typ != "text" && typ != "bytes" {
 				return "", rt.typeError("import attribute type '" + typ + "' is not supported")
 			}
 		}
@@ -1298,7 +1335,8 @@ func (rt *Runtime) namespaceDefineProperty(ns, key, descVal Value) *ThrowError {
 // syntheticModule builds a module record whose exports come from a host-parsed
 // resource rather than from JavaScript source. A JSON module has the single
 // export "default" holding JSON.parse of its text (ParseJSONModule /
-// CreateDefaultExportSyntheticModule); a text module has the text itself, and
+// CreateDefaultExportSyntheticModule); a text module has the text itself, a bytes
+// module the bytes, and
 // no other attribute type is supported.
 //
 // It has no *svFunc: nothing to link, nothing to evaluate. The record holds the
@@ -1313,6 +1351,22 @@ func (rt *Runtime) syntheticModule(key, typ, src string) (*moduleRecord, *Syntax
 			path:    key,
 			exports: map[string]int{"default": 0},
 			locals:  []Value{rt.newString(src)},
+			status:  modEvaluated,
+		}, nil, nil
+	}
+	if typ == "bytes" {
+		// CreateBytesModule: the file again, as a Uint8Array nobody can write to.
+		buf := rt.newArrayBuffer(len(src))
+		copy(rt.objPtr(buf).abuf, src)
+		rt.objPtr(buf).setSlot(slotImmutableBuffer, mkbool(true))
+		v, e := rt.newTypedArray(taUint8, []Value{buf})
+		if e != nil {
+			return nil, nil, e
+		}
+		return &moduleRecord{
+			path:    key,
+			exports: map[string]int{"default": 0},
+			locals:  []Value{v},
 			status:  modEvaluated,
 		}, nil, nil
 	}

@@ -3021,6 +3021,8 @@ const (
 	// share this one Flags field. It was 1<<3 -- exFrom -- and every
 	// `export … from` in the tree read as a deferred request.
 	importPhaseDefer = 1 << 6
+	// importPhaseSource marks `import source x from "m"`.
+	importPhaseSource = 1 << 7
 	// exportNameFromString marks a ModuleExportName written as a StringLiteral
 	// rather than an IdentifierName.
 	exportNameFromString = 1 << 2
@@ -3073,6 +3075,24 @@ func (p *parser) parseImportStmt() *Node {
 	if p.next() == TokIdentifier && p.tokIdentStr() == "defer" && p.la() == TokMul {
 		decl.Flags |= importPhaseDefer
 		p.consume()
+	}
+	// `source` names a phase when a binding follows it, and `from` can be that
+	// binding: `import source from "m"` has none, `import source from from "m"` has.
+	if p.next() == TokIdentifier && p.tokIdentStr() == "source" {
+		mark := p.lx.save()
+		p.consume()
+		phase := isIdentLikeTok(p.next())
+		if phase && p.tok() == TokFrom {
+			phase = p.la() == TokFrom
+		}
+		if phase {
+			decl.Flags |= importPhaseSource
+			p.importDeclAddBinding(decl, "default", p.tokIdentStr(), true, importBindDefault)
+			p.consume()
+			sawClause = true
+			goto parseFrom
+		}
+		p.lx.restore(mark)
 	}
 	if isIdentLikeTok(p.next()) {
 		sawClause = true

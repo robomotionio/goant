@@ -49,6 +49,7 @@ const (
 	slotMatchallDone
 	slotRawJSON           // a JSON.rawJSON object's [[RawJSON]] text (a String)
 	slotImmutableBuffer   // marks an ArrayBuffer's [[ArrayBufferIsImmutable]] slot
+	slotModuleSourceClass // a module source object's [[ModuleSourceClassName]] (a String)
 	slotWeakRefTarget     // a WeakRef's [[WeakRefTarget]] (also its brand)
 	slotErrorFrames       // an error's captured call sites (an Array of CallSite)
 	slotCallSite          // one CallSite's fields (an Array; see builtin_error_stack.go)

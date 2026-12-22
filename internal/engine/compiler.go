@@ -658,7 +658,7 @@ func (rt *Runtime) compileProgram(prog *Node, filename, source string, isEval, i
 					imported = "*" // `import * as ns`: the whole namespace
 				}
 				c.fn.moduleIndirect[exported] = indirectExport{
-					specifier: mi.specifier, importName: imported, deferred: mi.deferred}
+					specifier: mi.specifier, importName: imported, deferred: mi.deferred, source: mi.source}
 				break
 			}
 		}
