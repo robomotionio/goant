@@ -79,6 +79,9 @@ func (rt *Runtime) getField(obj Value, name string) (Value, *ThrowError) {
 					if !p.hasGetter {
 						return mkundef(), nil
 					}
+					if v, ok := rt.legacyFunctionProperty(p.getter, obj, name); ok {
+						return v, nil
+					}
 					return rt.callValue(p.getter, obj, nil)
 				}
 				if i := o.argMap().index(name); i >= 0 {
@@ -261,6 +264,9 @@ func (rt *Runtime) setFieldR(obj Value, name string, v Value) (bool, *ThrowError
 				if o.isAccessorSlot(uint32(slot)) {
 					p := o.shape.propAt(uint32(slot))
 					if p.hasSetter {
+						if _, ok := rt.legacyFunctionProperty(p.setter, obj, name); ok {
+							return false, nil // read-only
+						}
 						_, e := rt.callValue(p.setter, obj, []Value{v})
 						return true, e
 					}

@@ -800,7 +800,7 @@ func isInstanceFieldMember(m *Node) bool {
 	if m.Flags&(fnStatic|fnGetter|fnSetter) != 0 {
 		return false
 	}
-	if m.Flags&fnComputed == 0 && m.Left != nil && m.Left.Kind == NIdent && m.Left.Str == "constructor" {
+	if m.Flags&fnComputed == 0 && isCtorKey(m.Left) {
 		return false
 	}
 	if m.Right != nil && m.Right.Kind == NFunc && m.Right.Flags&fnMethod != 0 {
@@ -1067,8 +1067,7 @@ func (c *compiler) compileClass(n *Node) {
 	// Find the constructor method, if any.
 	var ctorFn *Node
 	for _, m := range n.Args {
-		if m.Kind == NMethod && m.Left != nil && m.Left.Kind == NIdent &&
-			m.Left.Str == "constructor" && m.Flags&fnStatic == 0 {
+		if m.Kind == NMethod && m.Flags&(fnStatic|fnComputed) == 0 && isCtorKey(m.Left) {
 			ctorFn = m.Right
 		}
 	}
@@ -1264,7 +1263,7 @@ func (c *compiler) compileClass(n *Node) {
 			}
 			continue
 		}
-		if m.Left != nil && m.Left.Kind == NIdent && m.Left.Str == "constructor" && m.Flags&fnStatic == 0 {
+		if m.Flags&(fnStatic|fnComputed) == 0 && isCtorKey(m.Left) {
 			continue
 		}
 		target := protoSlot
@@ -1444,6 +1443,16 @@ func (c *compiler) compileClass(n *Node) {
 	if ownPrivEnv {
 		c.emit(OpSpecialObj)
 		c.emitByte(5)
+	}
+
+	// Every binding of the definition's own is a new one next time it is
+	// evaluated: detach the cells this evaluation's closures captured, or a class
+	// in a loop would find its name, its keys and its super() pointing at the last
+	// one made.
+	for i := slotMark; i < len(c.locals); i++ {
+		if c.locals[i].captured {
+			c.emitOpU16(OpCloseUpval, uint16(i))
+		}
 	}
 
 	// The class value is the constructor.

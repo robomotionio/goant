@@ -197,6 +197,9 @@ func (c *compiler) emitFieldOp(op Opcode, name string) {
 		c.syntaxErrorf("Private field %s must be declared in an enclosing class", quotedName(name))
 		return
 	}
+	if name == "caller" && !c.fn.isStrict {
+		c.rt.wantCallerChain() // before the call it asks about has been made
+	}
 	idx := c.constant(c.rt.internString(c.privateKey(name)))
 	c.emit(op)
 	c.emitU32(uint32(idx))

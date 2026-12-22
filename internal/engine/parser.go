@@ -609,6 +609,10 @@ func (p *parser) parseStmtList(out *[]*Node, stopAtRBrace, directiveCtx bool) {
 		}
 		if isUseStrict(stmt) {
 			p.lx.strict = true
+			// Automatic semicolon insertion peeked at the token after the directive,
+			// and what that token is may depend on the mode: `0755` is a number no
+			// longer. Read it again.
+			p.lx.rescan()
 			// A "use strict" directive makes the whole function strict, including any
 			// earlier prologue string. A prologue string before it that used a legacy
 			// octal / non-octal decimal escape is now an illegal strict string literal.
@@ -659,7 +663,7 @@ func (p *parser) parseBindingPattern() *Node {
 	// `yield`/`await` are contextual: valid BindingIdentifiers except where the
 	// current context reserves them (a generator body for yield, an async body for
 	// await, or strict mode) — strictCheckBindingIdent enforces exactly that.
-	if p.tok() == TokYield || p.tok() == TokAwait {
+	if p.tok() == TokYield || p.tok() == TokAwait || p.tok() == TokLet || p.tok() == TokStatic {
 		id := mkIdent(p.tokStr())
 		id.SrcOff = uint32(p.toff())
 		p.strictCheckBindingIdent(id.Str)
@@ -789,6 +793,12 @@ func isClassFieldMember(m *Node) bool {
 		return false
 	}
 	return true
+}
+
+// isCtorKey reports whether a class element key spells "constructor", as a name or
+// as a string literal: `"constructor"() {}` is the constructor too.
+func isCtorKey(key *Node) bool {
+	return key != nil && (key.Kind == NIdent || key.Kind == NString) && key.Str == "constructor"
 }
 
 // isPrivateMemberProp reports whether an NMember's property node names a private
@@ -1059,6 +1069,10 @@ func (p *parser) parsePrimary() *Node {
 			return p.mk(NEmpty)
 		}
 		n := p.mkIdentFromTok()
+		if isUntokenizedReservedWord(n.Str) {
+			p.errorf("Unexpected reserved word")
+			return p.mk(NEmpty)
+		}
 		// A strict future-reserved word (implements/interface/package/private/
 		// protected/public — let/static/yield have their own tokens) may not be an
 		// IdentifierReference in strict mode.
@@ -1163,6 +1177,10 @@ func (p *parser) parsePrimary() *Node {
 		if !p.inAsync {
 			if p.inStaticBlock {
 				p.errorf("'await' is not allowed in a class static block")
+				return p.mk(NEmpty)
+			}
+			if p.lx.module {
+				p.errorf("'await' is reserved in a module")
 				return p.mk(NEmpty)
 			}
 			n := p.mkIdentFromTok()
@@ -1542,6 +1560,11 @@ func (p *parser) parsePrivateName() *Node {
 	}
 	n := p.mkPrivateIdentFromTok()
 	p.consume()
+	// `#x in obj` is the one place a private name stands on its own.
+	if p.next() != TokIn {
+		p.errorf("private name %s is only valid as the left operand of 'in'", n.Str)
+		return p.mk(NEmpty)
+	}
 	return n
 }
 
@@ -1601,6 +1624,10 @@ func isReservedWordTok(t Token) bool {
 	return false
 }
 
+// isUntokenizedReservedWord reports the two ReservedWords the lexer hands over as
+// plain identifiers.
+func isUntokenizedReservedWord(name string) bool { return name == "enum" || name == "extends" }
+
 // tokIsEscapedReservedWord reports whether the current TokIdentifier is a
 // reserved word written with a Unicode escape (e.g. `break` → "break").
 // Such a token is a valid property name but not a valid identifier reference or
@@ -1628,6 +1655,10 @@ func (p *parser) tokIsEscapedReservedWord() bool {
 func (p *parser) validatePatternTarget(n *Node) {
 	switch {
 	case n == nil:
+	case n.Flags&fnParen != 0 && (n.Kind == NArray || n.Kind == NObject):
+		// `[([a])] = …`: a parenthesized literal is not reinterpreted as a pattern,
+		// and a literal is not a target.
+		p.errorf("Invalid destructuring assignment target")
 	case n.Kind == NArray:
 		p.validateArrayPattern(n)
 	case n.Kind == NObject:
@@ -1672,6 +1703,10 @@ func (p *parser) validateObjectPattern(n *Node) {
 		}
 		target := prop.Right
 		if target != nil && (target.Kind == NAssign || target.Kind == NAssignPat) {
+			if target.Flags&fnParen != 0 { // `{a: (b = 1)}` is not a default
+				p.errorf("Invalid destructuring assignment target")
+				return
+			}
 			target = target.Left
 		}
 		p.validatePatternTarget(target)
@@ -1710,6 +1745,10 @@ func (p *parser) validateArrayPattern(n *Node) {
 			}
 			p.validatePatternTarget(e.Right)
 		case NAssign, NAssignPat:
+			if e.Flags&fnParen != 0 {
+				p.errorf("Invalid destructuring assignment target")
+				return
+			}
 			p.validatePatternTarget(e.Left)
 		}
 	}
@@ -1757,9 +1796,24 @@ func (p *parser) parseObjectKey(prop *Node) {
 		// literal (`{ get #x(){} }`, `{ *#x(){} }`).
 		p.errorf("Private names are not allowed in object literals")
 	default:
+		// An IdentifierName: any word, reserved or not, however it is spelled.
+		if !isPrivateIdentLikeTok(p.tok()) && !p.escKeyword() {
+			p.unexpected()
+			return
+		}
 		prop.Left = p.mkIdentFromTok()
 		p.consume()
 	}
+}
+
+// parseMethodFunc parses a method's parameters and body. Its name has been read
+// already as a property key, so unlike a function's it may not have one here.
+func (p *parser) parseMethodFunc() *Node {
+	if p.next() != TokLParen {
+		p.unexpected()
+		return p.mk(NFunc)
+	}
+	return p.parseFunc()
 }
 
 func (p *parser) parseObject() *Node {
@@ -1782,8 +1836,9 @@ func (p *parser) parseObject() *Node {
 			if p.next() == TokComma {
 				p.consume()
 				n.Flags |= nodeRestComma // a rest followed by a comma is invalid in a pattern
+				continue
 			}
-			continue
+			break
 		}
 
 		if p.tok() == TokLBracket {
@@ -1797,18 +1852,19 @@ func (p *parser) parseObject() *Node {
 			p.next()
 			p.parseObjectKey(prop)
 			p.pendingGenerator = true // body gets a yield context
-			prop.Right = p.parseFunc()
+			prop.Right = p.parseMethodFunc()
 			prop.Right.Flags |= fnGenerator | fnMethod
 			prop.Right.SrcOff = prop.SrcOff
 			n.Args = append(n.Args, prop)
 			if p.next() == TokComma {
 				p.consume()
+				continue
 			}
-			continue
+			break
 		} else if p.tlen() == 3 && (p.tokStr() == "get" || p.tokStr() == "set") {
 			gs := p.tokStr()[0]
 			la := p.la()
-			if la != TokColon && la != TokLParen && la != TokComma && la != TokRBrace {
+			if la != TokColon && la != TokLParen && la != TokComma && la != TokRBrace && la != TokAssign {
 				p.consume()
 				if gs == 'g' {
 					prop.Flags |= fnGetter
@@ -1817,7 +1873,7 @@ func (p *parser) parseObject() *Node {
 				}
 				p.next()
 				p.parseObjectKey(prop)
-				prop.Right = p.parseFunc()
+				prop.Right = p.parseMethodFunc()
 				if !p.validateAccessorParams(prop.Right, prop.Flags) {
 					return n
 				}
@@ -1826,8 +1882,9 @@ func (p *parser) parseObject() *Node {
 				n.Args = append(n.Args, prop)
 				if p.next() == TokComma {
 					p.consume()
+					continue
 				}
-				continue
+				break
 			}
 			prop.Left = p.mkIdentFromTok()
 			p.consume()
@@ -1836,7 +1893,7 @@ func (p *parser) parseObject() *Node {
 			// `async [no LineTerminator here] MethodDefinition`: a line terminator
 			// after `async` makes it an ordinary property name, not the async
 			// modifier (`{ async \n foo(){} }` is then a missing-comma SyntaxError).
-			if la != TokColon && la != TokLParen && la != TokComma && la != TokRBrace &&
+			if la != TokColon && la != TokLParen && la != TokComma && la != TokRBrace && la != TokAssign &&
 				!p.lookaheadCrossesLineTerminator() {
 				p.consume()
 				prop.Flags |= fnAsync
@@ -1849,7 +1906,7 @@ func (p *parser) parseObject() *Node {
 				p.parseObjectKey(prop)
 				p.pendingAsync = true
 				p.pendingGenerator = prop.Flags&fnGenerator != 0
-				prop.Right = p.parseFunc()
+				prop.Right = p.parseMethodFunc()
 				prop.Right.Flags |= fnAsync | fnMethod
 				if prop.Flags&fnGenerator != 0 {
 					prop.Right.Flags |= fnGenerator
@@ -1858,8 +1915,9 @@ func (p *parser) parseObject() *Node {
 				n.Args = append(n.Args, prop)
 				if p.next() == TokComma {
 					p.consume()
+					continue
 				}
-				continue
+				break
 			}
 			prop.Left = p.mkIdentFromTok()
 			p.consume()
@@ -1877,8 +1935,10 @@ func (p *parser) parseObject() *Node {
 			prop.Left = p.mkStringFromTok()
 			p.consume()
 		} else {
-			prop.Left = p.mkIdentFromTok()
-			p.consume()
+			p.parseObjectKey(prop)
+		}
+		if p.hasErr() {
+			return n
 		}
 
 		if p.next() == TokColon {
@@ -1900,7 +1960,7 @@ func (p *parser) parseObject() *Node {
 			}
 			prop.Right = p.parseAssign()
 		} else if p.tok() == TokLParen {
-			prop.Right = p.parseFunc()
+			prop.Right = p.parseMethodFunc()
 			prop.Right.Flags |= fnMethod
 			prop.Right.SrcOff = prop.SrcOff
 		} else {
@@ -2728,13 +2788,16 @@ func (p *parser) parseClass() *Node {
 			method.Left = bi
 			p.consume()
 		} else {
+			if !isPrivateIdentLikeTok(p.tok()) && !p.escKeyword() {
+				p.unexpected()
+				return cls
+			}
 			method.Left = p.mkIdentFromTok()
 			p.consume()
 		}
 		method.Flags = flags
 
-		if flags&fnStatic == 0 && flags&fnGenerator != 0 && method.Left != nil &&
-			method.Left.Kind == NIdent && method.Left.Str == "constructor" {
+		if flags&(fnStatic|fnComputed) == 0 && flags&fnGenerator != 0 && isCtorKey(method.Left) {
 			p.errorf("Class constructor may not be a generator")
 			return cls
 		}
@@ -2742,8 +2805,7 @@ func (p *parser) parseClass() *Node {
 		// accessor or async method (a constructor can't be a special method — the
 		// generator case is rejected above), and a class may declare at most one.
 		if flags&(fnStatic|fnComputed) == 0 &&
-			method.Left != nil && method.Left.Kind == NIdent &&
-			method.Left.Str == "constructor" {
+			isCtorKey(method.Left) {
 			if flags&(fnGetter|fnSetter|fnAsync) != 0 {
 				p.errorf("Class constructor may not be an accessor or async method")
 				return cls
@@ -2773,10 +2835,16 @@ func (p *parser) parseClass() *Node {
 			p.consume()
 			// A field initializer is evaluated in a function-like context where
 			// `new.target` is meaningful (it evaluates to undefined).
-			savedNT := p.newTargetOK
-			p.newTargetOK = true
+			//
+			// And like a function's body it is not the enclosing one's, so `await`
+			// and `yield` are not operators in it even inside an async generator.
+			savedNT, savedAsync, savedGen, savedSB := p.newTargetOK, p.inAsync, p.inGenerator, p.inStaticBlock
+			savedStrict := p.lx.strict
+			p.newTargetOK, p.inAsync, p.inGenerator, p.inStaticBlock = true, false, false, false
+			p.lx.strict = true
 			method.Right = p.parseAssign()
-			p.newTargetOK = savedNT
+			p.newTargetOK, p.inAsync, p.inGenerator, p.inStaticBlock = savedNT, savedAsync, savedGen, savedSB
+			p.lx.strict = savedStrict
 			if !p.classFieldASI() {
 				return cls
 			}
@@ -3636,6 +3704,10 @@ func (p *parser) parseFor() *Node {
 	}
 
 	la := p.next()
+	if isForAwait && la != TokOf && !(la == TokIdentifier && p.tlen() == 2 && p.tokStr() == "of") {
+		p.errorf("'for await' is only valid with 'of'")
+		return p.mk(NEmpty)
+	}
 	if la == TokIn {
 		p.consume()
 		n := p.mk(NForIn)
@@ -3853,14 +3925,19 @@ func (p *parser) parseExprStmt() *Node {
 		escName, escIdent = p.escapedIdentName()
 	}
 	labelTok := escIdent || p.tok() == TokIdentifier || isContextualIdentTok(p.tok()) ||
+		((p.tok() == TokLet || p.tok() == TokStatic) && !p.lx.strict) ||
 		(p.tok() == TokYield && !p.inGenerator && !p.lx.strict) ||
-		(p.tok() == TokAwait && !p.inAsync && !p.inStaticBlock)
+		(p.tok() == TokAwait && !p.lx.module && !p.inAsync && !p.inStaticBlock)
 	if labelTok {
 		if p.la() == TokColon {
 			label := p.mk(NLabel)
 			label.Str = p.tokIdentStr()
 			if escIdent {
 				label.Str = escName
+			}
+			if isUntokenizedReservedWord(label.Str) {
+				p.errorf("Unexpected reserved word")
+				return label
 			}
 			p.consume()
 			p.next()

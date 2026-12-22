@@ -441,6 +441,10 @@ type Runtime struct {
 	// rather than what it allocates. See SetHeapLimit.
 	heapLimit uint64
 
+	// callerChain is set once a script asks a function for its caller. See
+	// wantCallerChain.
+	callerChain bool
+
 	// jitEnabled is whether this Runtime compiles and enters compiled code. Its
 	// initial value is the process default — GOANT_JIT — and a host may change
 	// it at any time through SetJITEnabled.

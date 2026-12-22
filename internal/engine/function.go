@@ -39,18 +39,6 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 	obj.defineOwn("name", rt.internString(fn.name), attrConfigurable)
 
 	fnVal := mkval(TFunc, uint64(oh))
-	// Annex B legacy: an ORDINARY non-strict function declaration or expression
-	// carries its own `caller` and `arguments`, which shadow the %ThrowTypeError%
-	// accessors on Function.prototype. Every other function kind — strict,
-	// generator, async, arrow, method/accessor, class constructor — has none and
-	// keeps throwing through the prototype. goant tracks no caller chain, so the
-	// value is undefined — which the tests read as "this host does not implement
-	// the extension" and skip, whereas null reads as a real (non-callable) caller.
-	if !fn.isStrict && !fn.isArrow && !fn.isAsync && !fn.isGenerator &&
-		!fn.isMethod && !fn.isClassCtor {
-		obj.defineOwn("caller", mkundef(), attrConfigurable)
-		obj.defineOwn("arguments", mkundef(), attrConfigurable)
-	}
 	// Ordinary and generator functions carry a .prototype; arrow, async, and
 	// concise methods / accessors do not (and methods/accessors have no
 	// [[Construct]]).
@@ -84,6 +72,85 @@ func (rt *Runtime) newFunction(fn *svFunc, upvals []*upvalue) Value {
 		obj.defineOwn("prototype", rt.newObject(rt.genProto), attrWritable)
 	}
 	return fnVal
+}
+
+// legacyFunctionProperty answers `f.caller` and `f.arguments` for an ordinary
+// non-strict function, the way browsers do: the function that called the
+// innermost running activation of f, and the arguments of that activation, or
+// null.
+//
+// The specification only says what may not be revealed. Every function inherits
+// a caller and an arguments accessor that throw; these are asked for exactly
+// when one of those is about to run, so a function has no properties of its own
+// for them and reading anything else costs nothing. ok is false when the
+// accessor should run after all — for strict functions, classes, methods,
+// arrows, generators, async functions, built-ins and bound functions.
+func (rt *Runtime) legacyFunctionProperty(accessor, fnVal Value, name string) (v Value, ok bool) {
+	if name != "caller" && name != "arguments" {
+		return 0, false
+	}
+	ao, fo := rt.objPtr(accessor), rt.objPtr(fnVal)
+	if ao == nil || fo == nil || fo.clPtr == nil || accessor != rt.agent.realms[ao.realm].poison ||
+		!hasLegacyProperties(fo.clPtr.fn) {
+		return 0, false
+	}
+	rt.wantCallerChain()
+	d := min(rt.frameDepth, len(rt.frames)-1)
+	for ; d >= 1; d-- {
+		if f := &rt.frames[d]; f.fn != nil && f.fnVal == fnVal {
+			break
+		}
+	}
+	if d < 1 {
+		return mknull(), true // not running
+	}
+	if name == "arguments" {
+		args := rt.frames[d].args
+		a := rt.newObject(rt.objectProto)
+		ao := rt.objPtr(a)
+		for i, v := range args {
+			ao.defineOwn(numberToString(float64(i)), v, attrDefault)
+		}
+		ao.defineOwn("length", mknum(float64(len(args))), attrWritable|attrConfigurable)
+		ao.defineOwn("callee", fnVal, attrWritable|attrConfigurable)
+		if rt.symIterator != 0 {
+			if vals, ok := rt.objPtr(rt.arrayProto).getOwn("values"); ok {
+				ao.defineOwnSymbol(rt.symIterator.handle(), vals, attrWritable|attrConfigurable)
+			}
+		}
+		return a, true
+	}
+	for d--; d >= 1; d-- {
+		f := &rt.frames[d]
+		if f.fn == nil {
+			break // a built-in made the call
+		}
+		if f.fnVal.IsUndefined() {
+			continue // eval code, which is not a function: look at who ran it
+		}
+		if !hasLegacyProperties(f.fn) {
+			break // strict code may not be found out this way
+		}
+		return f.fnVal, true
+	}
+	return mknull(), true
+}
+
+// hasLegacyProperties reports whether functions made from fn answer to
+// legacyFunctionProperty.
+func hasLegacyProperties(fn *svFunc) bool {
+	return !fn.isStrict && !fn.isArrow && !fn.isAsync && !fn.isGenerator && !fn.isMethod && !fn.isClassCtor
+}
+
+// wantCallerChain has every call from here on publish its frame. A compiled call
+// site calls a compiled function without telling the runtime (see jitcall.go),
+// which leaves holes in the chain f.caller is read off; once a script has shown
+// an interest, no more sites are filled and the ones that are get retired.
+func (rt *Runtime) wantCallerChain() {
+	if !rt.callerChain {
+		rt.callerChain = true
+		icEpochBump()
+	}
 }
 
 // closureOf resolves a function Value to its backing closure.
