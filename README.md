@@ -5,9 +5,9 @@
 # goant
 
 A JavaScript engine in pure Go, built to embed in Go applications. It passes
-**all but two of test262's 53,573 tests**, with nothing excluded, and ships an
-opt-in baseline JIT for amd64 and arm64. No cgo, nothing to fetch at build time,
-one static binary, and it cross-compiles wherever Go does.
+**99.99% of test262** (53,571 of 53,573 tests), and ships an opt-in baseline JIT
+for amd64 and arm64. No cgo, nothing to fetch at build time, one static binary,
+and it cross-compiles wherever Go does.
 
 ```go
 rt := goant.New()
@@ -256,21 +256,28 @@ rather than an error.
 
 ## Conformance
 
-**53,571 of test262's 53,573 tests, with nothing excluded.** Not a profile, not a
-subset. `./goant-t262 -all` runs every file in the suite, and the result is the
+**99.99% of test262: 53,571 of 53,573 tests.** Not a profile, not a subset:
+`./goant-t262 -all` skips nothing for being unimplemented, and the result is the
 same with the JIT on. The two that fail contradict a third that passes; see
 [Status](#status).
 
+The suite has two more files, 53,575 in all, that are not counted either way.
+They are the `Atomics.wait` tests flagged `CanBlockIsFalse`, written for a host
+whose main thread cannot block. goant's can, and test262 says to run only the
+variant that matches the host.
+
+This is the score of `main`. The latest tagged release, v0.2.1, predates the
+work that reached it.
+
 | suite | goant | goja | otto |
 |---|---|---|---|
-| **Test262** (`-all`, every file) | **53,571 / 53,573** | 34,377, 64.2% | 11,205, 20.9% |
+| **Test262** (`-all`) | **53,571 / 53,573** | 34,377, 64.2% | 11,205, 20.9% |
 | Test262 `built-ins/RegExp` | **1,879 / 1,879** | 997, 53.1% | 538, 28.6% |
 | ant's compat-table corpus (ES1–ESNext) | **1514 / 1514** | n/a | n/a |
 | V8's `mjsunit` | 2,711 / 3,149 | n/a | n/a |
 
-All three were scored on the same test262 checkout through the same harness, so
-the numbers mean the same thing, and they are the three pure-Go engines in the
-order we ran them. `RegExp` is broken out because RPA flows lean on it heavily;
+All three were scored on the same test262 checkout, goja and otto with an earlier
+version of the runner (see the note below). `RegExp` is broken out because RPA flows lean on it heavily;
 the regex *literal* grammar is a second measurement, at 238 / 238 against goja's
 210 and otto's 40. Neither goja nor otto has an ES module goal, so the runner
 declines module tests rather than emulating them.
@@ -291,7 +298,9 @@ tests goant has gained since; theirs have not been re-measured.
 ## Benchmarks
 
 Measured on an idle Azure `Standard_D8s_v5` created for the purpose. Scripts are
-in the repository, and the Environment note below has the commands.
+in the repository, and the Environment note below has the commands. The goant
+figures predate the conformance work that took test262 to 99.99% and have not
+been re-measured since.
 
 ### Octane 2.0
 
@@ -547,7 +556,7 @@ CGO_ENABLED=0 go build -o goant-conf ./cmd/goant-conf
 CGO_ENABLED=0 go build -o goant-t262 ./cmd/goant-t262
 
 ./goant-conf --runner ./goant --profile interp         # ant's corpus: 1514/1514
-./goant-t262 -all -t262 ../test262                     # every file, nothing skipped
+./goant-t262 -all -t262 ../test262                     # the whole suite
 ./goant-t262 -all -t262 ../test262 -runner goja-run    # the same, for goja
 ```
 
