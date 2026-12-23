@@ -5,7 +5,7 @@
 # goant
 
 A JavaScript engine in pure Go, built to embed in Go applications. It passes
-**99.99% of test262** (53,571 of 53,573 tests), and ships an opt-in baseline JIT
+**99.99% of test262**'s 53,573 tests, and ships an opt-in baseline JIT
 for amd64 and arm64. No cgo, nothing to fetch at build time, one static binary,
 and it cross-compiles wherever Go does.
 
@@ -266,8 +266,11 @@ They are the `Atomics.wait` tests flagged `CanBlockIsFalse`, written for a host
 whose main thread cannot block. goant's can, and test262 says to run only the
 variant that matches the host.
 
-This is the score of `main`. The latest tagged release, v0.2.1, predates the
-work that reached it.
+This is the score of v0.3.0 and later, measured on Apple Silicon. On amd64 one or
+two more tests fail, 53,570 on macOS and 53,569 on Linux and Windows:
+`staging/sm/Math/sinh-approx.js`, on the last digits of one `Math.sinh` result,
+and, on Linux and Windows, `intl402/Temporal/ZonedDateTime/links.js`, on time zone
+aliases. Neither arm64 Linux nor arm64 Windows has been scored.
 
 | suite | goant | goja | otto |
 |---|---|---|---|
@@ -282,7 +285,7 @@ the regex *literal* grammar is a second measurement, at 238 / 238 against goja's
 210 and otto's 40. Neither goja nor otto has an ES module goal, so the runner
 declines module tests rather than emulating them.
 
-Every directory is at 100% except `staging/sm`, SpiderMonkey's imported suite, at
+On Apple Silicon every directory is at 100% except `staging/sm`, SpiderMonkey's imported suite, at
 1,404 / 1,406. **Temporal and Intl are implemented**, including the sixteen
 non-ISO calendars and CLDR-driven formatting, and so are the staged proposals the
 suite covers: decorators and auto-accessors, deferred and source-phase imports,
